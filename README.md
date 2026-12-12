@@ -43,6 +43,10 @@ ptvr node stop
 
 The default player uses WebGL 2, native HLS if available and otherwise bundled hls.js light 1.6.13. Choose `--player vlc`, `--player ffplay` or `--player url` for other playback. URL mode returns a temporary loopback playlist and player URL. Protect both as bearer credentials. The desktop Panorama view uses the left eye of stereo content. VLC and FFplay open the encoded layout directly.
 
+## Inspect a public manifest
+
+Use `ptvr --json stream manifest "$STREAM_ID" > announcement.json` on a connected receiver. This exports the public stream ID, publisher ID, protobuf-encoded Ed25519 public key, exact signed message and signature. The last three fields are hexadecimal. Metadata inside the message is public. The export contains no private key, session URL or media decryption key. The [ledger replay test](../ptvr-ledger/README.md) independently verifies the signature and stream ID before using the encoded sizes and ciphertext hashes of a complete fragment pair.
+
 ## Leave a computer relaying
 
 ~~~sh

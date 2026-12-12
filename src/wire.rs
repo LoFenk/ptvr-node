@@ -221,6 +221,18 @@ impl<T: Serialize + Domain> Signed<T> {
 }
 pub type Card = Signed<Live>;
 impl Card {
+    /// Public, signed bytes for offline verification by independent clients.
+    /// Preserve the exact serialization so metadata needs no re-encoding.
+    pub fn export(&self) -> Result<serde_json::Value> {
+        self.body.check()?;
+        let owner = self.verify()?;
+        Ok(serde_json::json!({
+            "id":self.id(), "publisher":owner.to_string(),
+            "public_key":hex::encode(&self.key),
+            "message":hex::encode(Self::message(&self.body)?),
+            "signature":hex::encode(&self.sig),
+        }))
+    }
     pub fn id(&self) -> String {
         hash(&[self.key.as_slice(), self.body.session.as_bytes()].concat())
     }

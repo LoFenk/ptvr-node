@@ -106,6 +106,10 @@ enum Peers {
 #[derive(Subcommand)]
 enum Stream {
     List,
+    /// Export the current signed public announcement for independent verification.
+    Manifest {
+        id: String,
+    },
     Start(Box<capture::Start>),
     Stop,
 }
@@ -377,6 +381,9 @@ fn invoke(c: Cli) -> Result<Value> {
             Action::Start { source: *source }
         }
         Cmd::Stream { cmd: Stream::Stop } => Action::Stop,
+        Cmd::Stream {
+            cmd: Stream::Manifest { id },
+        } => Action::Manifest { id },
         Cmd::Stream { cmd: Stream::List } => Action::Search {
             q: String::new(),
             tag: String::new(),

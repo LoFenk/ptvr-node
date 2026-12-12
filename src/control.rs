@@ -30,6 +30,9 @@ pub enum Action {
         tag: String,
         projection: Option<u16>,
     },
+    Manifest {
+        id: String,
+    },
     Start {
         source: capture::Start,
     },
@@ -120,6 +123,10 @@ impl Engine {
       "projection":b.info.projection,"layout":b.info.layout,"segments":b.parts.len(),"routes":r.via.len(),"test_credit":b.test_credit}))
     }).take(50).collect::<Vec<_>>();
                 json!({"streams":rows})
+            }
+            Action::Manifest { id } => {
+                let (card, _, _) = self.sources(&id)?;
+                card.export()?
             }
             Action::Start { source } => self.start(source)?,
             Action::Stop => {
