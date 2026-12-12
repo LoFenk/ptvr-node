@@ -1,0 +1,8 @@
+/target/
+.DS_Store
+*.log
+__pycache__/
+node_modules/
+identity.key
+api.json
+node.sqlite*

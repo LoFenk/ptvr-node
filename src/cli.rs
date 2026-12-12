@@ -1,0 +1,470 @@
+use super::*;
+use clap::{Args, Parser, Subcommand};
+use control::Action;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write, path::Path};
+
+#[derive(Parser)]
+#[command(name = "ptvr", version, about = "PeerTubeVR • public live video lab")]
+struct Cli {
+    #[arg(long, global = true, env = "PTVR_HOME")]
+    home: Option<PathBuf>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+#[derive(Subcommand)]
+enum Cmd {
+    Node {
+        #[command(subcommand)]
+        cmd: NodeCmd,
+    },
+    Status,
+    Devices,
+    Doctor,
+    Wallet {
+        #[command(subcommand)]
+        cmd: Wallet,
+    },
+    Peers {
+        #[command(subcommand)]
+        cmd: Peers,
+    },
+    Relay {
+        #[command(subcommand)]
+        cmd: Relay,
+    },
+    Stream {
+        #[command(subcommand)]
+        cmd: Stream,
+    },
+    Search {
+        #[arg(default_value = "")]
+        q: String,
+        #[arg(long, default_value = "")]
+        tag: String,
+        #[arg(long)]
+        projection: Option<u16>,
+    },
+    Watch {
+        id: String,
+        #[arg(long,value_parser=bytes)]
+        max_spend: u64,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, default_value = "browser")]
+        player: String,
+    },
+    Close,
+}
+#[derive(Subcommand)]
+enum NodeCmd {
+    Run(Config),
+    Stop,
+}
+#[derive(Subcommand)]
+enum Wallet {
+    Create,
+    /// Raise the lifetime amount of earnings moved to another device at this publisher.
+    Allocate {
+        #[arg(long)]
+        publisher: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long,value_parser=bytes)]
+        total: u64,
+        #[arg(long)]
+        yes: bool,
+    },
+    Balance {
+        #[arg(long)]
+        publisher: Option<String>,
+    },
+    Nickname {
+        name: String,
+    },
+}
+#[derive(Subcommand)]
+enum Relay {
+    Stats,
+    Pause,
+    Resume,
+    Limits {
+        #[arg(long,value_parser=rate)]
+        upload: Option<u64>,
+        #[arg(long,value_parser=bytes)]
+        monthly: Option<u64>,
+    },
+}
+#[derive(Subcommand)]
+enum Peers {
+    List,
+    Add { addr: String },
+}
+#[derive(Subcommand)]
+enum Stream {
+    List,
+    Start(Box<capture::Start>),
+    Stop,
+}
+#[derive(Args, Default)]
+pub struct Config {
+    /// Initialize a node identity if this directory has none.
+    #[arg(long)]
+    pub init: bool,
+    #[arg(long)]
+    pub relay: bool,
+    /// Opt in to LAN service discovery.
+    #[arg(long)]
+    pub lan: bool,
+    #[arg(long, default_value = "/ip4/127.0.0.1/udp/0/quic-v1")]
+    pub listen: String,
+    #[arg(long = "peer")]
+    pub peers: Vec<String>,
+    #[arg(long,default_value="50Mbps",value_parser=rate)]
+    pub upload_limit: u64,
+    #[arg(long,default_value="500GB",value_parser=bytes)]
+    pub monthly_limit: u64,
+    /// Publisher-local initial demo balance per identity. Never real credits.
+    #[arg(long,default_value="0B",value_parser=bytes)]
+    pub test_credit: u64,
+}
+fn amount(s: &str, units: &[(&str, u64)]) -> Result<u64, String> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, suffix) = s.split_at(n);
+    let scale = units
+        .iter()
+        .find(|(name, _)| *name == suffix)
+        .ok_or("invalid unit")?
+        .1;
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(scale))
+        .filter(|v| *v <= 1_000_000_000_000_000)
+        .ok_or("invalid amount".into())
+}
+fn bytes(s: &str) -> Result<u64, String> {
+    amount(
+        s,
+        &[
+            ("B", 1),
+            ("", 1),
+            ("KB", 1000),
+            ("MB", 1000000),
+            ("GB", 1000000000),
+            ("TB", 1000000000000),
+        ],
+    )
+}
+fn rate(s: &str) -> Result<u64, String> {
+    let v = amount(s, &[("Kbps", 125), ("Mbps", 125000), ("Gbps", 125000000)])?;
+    if v == 0 {
+        Err("rate must be positive".into())
+    } else {
+        Ok(v)
+    }
+}
+fn home() -> Result<PathBuf> {
+    Ok(directories::ProjectDirs::from("live", "ptvr", "PeerTubeVR")
+        .context("set PTVR_HOME")?
+        .data_local_dir()
+        .to_owned())
+}
+fn save(dir: &Path, name: &str, data: &[u8], overwrite: bool) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    if overwrite {
+        file.persist(dir.join(name))?;
+    } else {
+        file.persist_noclobber(dir.join(name))?;
+    }
+    Ok(())
+}
+fn key(dir: &Path, init: bool) -> Result<Keypair> {
+    let path = dir.join("identity.key");
+    if init && !path.exists() {
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.create(dir)?;
+        save(
+            dir,
+            "identity.key",
+            &Keypair::generate_ed25519().to_protobuf_encoding()?,
+            false,
+        )?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            ensure!(
+                meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+                "identity.key must be a private regular file (0600)"
+            );
+        }
+    }
+    Ok(Keypair::from_protobuf_encoding(
+        &fs::read(path).context("run ptvr wallet create first")?,
+    )?)
+}
+#[derive(Serialize, Deserialize)]
+struct Api {
+    port: u16,
+    token: String,
+}
+struct Guard(PathBuf);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub async fn run(dir: PathBuf, cfg: Config) -> Result<()> {
+    let identity = key(&dir, cfg.init)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))?;
+    lock.try_lock_exclusive()
+        .context("this profile is already running")?;
+    let me = identity.public().to_peer_id();
+    let db = Store::open(&dir)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let (net, rx) = mpsc::channel(64);
+    let api_token = token();
+    let state = State {
+        relay: cfg.relay,
+        up_limit: cfg.upload_limit,
+        month_limit: cfg.monthly_limit,
+        ..Default::default()
+    };
+    let node = Arc::new(Engine {
+        me,
+        key: identity,
+        db: Mutex::new(db),
+        state: Mutex::new(state),
+        net,
+        api_token: api_token.clone(),
+        port,
+        home: dir.clone(),
+        trial: cfg.test_credit,
+        buying: Default::default(),
+        pulls: Default::default(),
+        slots: Arc::new(Semaphore::new(12)),
+        stop: Default::default(),
+    });
+    let listen = cfg.listen.parse()?;
+    let seeds = cfg
+        .peers
+        .into_iter()
+        .map(|s| s.parse())
+        .collect::<Result<Vec<_>, _>>()?;
+    save(
+        &dir,
+        "api.json",
+        &serde_json::to_vec(&Api {
+            port,
+            token: api_token,
+        })?,
+        true,
+    )?;
+    let _guard = Guard(dir.join("api.json"));
+    eprintln!("PeerTubeVR lab   {me}   Local trial accounting only");
+    let res = tokio::select! {
+     res=mesh::run(node.clone(),rx,listen,seeds,cfg.lan)=>res,
+     res=control::server(node.clone(),listener)=>res,
+     _=tokio::signal::ctrl_c()=>Ok(()),
+     _=node.stop.notified()=>Ok(()),
+    };
+    node.stop_capture().await?;
+    res
+}
+pub fn request(dir: &Path, act: &Action) -> Result<Value> {
+    let api: Api =
+        serde_json::from_slice(&fs::read(dir.join("api.json")).context("node not running")?)?;
+    let res = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(14))
+        .build()?
+        .post(format!("http://127.0.0.1:{}/api", api.port))
+        .bearer_auth(api.token)
+        .json(act)
+        .send()
+        .context("cannot contact local node")?;
+    let value: Value = res.json()?;
+    if let Some(err) = value.get("error") {
+        bail!("{err}")
+    }
+    Ok(value)
+}
+fn invoke(c: Cli) -> Result<Value> {
+    let dir = if let Some(d) = c.home { d } else { home()? };
+    let act = match c.cmd {
+        Cmd::Doctor => {
+            return Ok(
+                json!({"home":dir,"ffmpeg":std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|o|o.status.success()),"running":request(&dir,&Action::Status).is_ok()}),
+            );
+        }
+        Cmd::Node {
+            cmd: NodeCmd::Run(cfg),
+        } => {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()?
+                .block_on(run(dir, cfg))?;
+            return Ok(Value::Null);
+        }
+        Cmd::Node { cmd: NodeCmd::Stop } => Action::Shutdown,
+        Cmd::Devices => return capture::devices(),
+        Cmd::Status | Cmd::Peers { cmd: Peers::List } | Cmd::Relay { cmd: Relay::Stats } => {
+            Action::Status
+        }
+        Cmd::Peers {
+            cmd: Peers::Add { addr },
+        } => Action::Add { addr },
+        Cmd::Wallet {
+            cmd: Wallet::Create,
+        } => return Ok(json!({"wallet":key(&dir,true)?.public().to_peer_id().to_string()})),
+        Cmd::Wallet {
+            cmd: Wallet::Nickname { name },
+        } => Action::Nick { name },
+        Cmd::Wallet {
+            cmd: Wallet::Balance { publisher },
+        } => Action::Balance { peer: publisher },
+        Cmd::Wallet {
+            cmd:
+                Wallet::Allocate {
+                    publisher,
+                    to,
+                    total,
+                    yes,
+                },
+        } => {
+            ensure!(
+                yes,
+                "supply --yes to raise the cumulative allocation for this wallet"
+            );
+            Action::Allocate {
+                publisher,
+                to,
+                total,
+            }
+        }
+        Cmd::Relay { cmd: Relay::Pause } => Action::Relay { enabled: false },
+        Cmd::Relay { cmd: Relay::Resume } => Action::Relay { enabled: true },
+        Cmd::Relay {
+            cmd: Relay::Limits { upload, monthly },
+        } => Action::Limits { upload, monthly },
+        Cmd::Stream {
+            cmd: Stream::Start(mut source),
+        } => {
+            if let Some(file) = source.file.as_mut() {
+                *file = file.canonicalize()?;
+            }
+            Action::Start { source: *source }
+        }
+        Cmd::Stream { cmd: Stream::Stop } => Action::Stop,
+        Cmd::Stream { cmd: Stream::List } => Action::Search {
+            q: String::new(),
+            tag: String::new(),
+            projection: None,
+        },
+        Cmd::Search { q, tag, projection } => Action::Search { q, tag, projection },
+        Cmd::Close => Action::Close,
+        Cmd::Watch {
+            id,
+            max_spend,
+            yes,
+            player,
+        } => {
+            ensure!(
+                yes,
+                "supply --yes to spend up to your stated limit in test bytes"
+            );
+            ensure!(
+                matches!(player.as_str(), "browser" | "url" | "vlc" | "ffplay"),
+                "choose browser, url, vlc or ffplay"
+            );
+            let r = request(&dir, &Action::Watch { id, max: max_spend })?;
+            if player == "url" {
+                return Ok(r);
+            }
+            let launch = if player == "browser" {
+                let url = r["player"].as_str().context("missing player")?;
+                #[cfg(target_os = "windows")]
+                let mut cmd = std::process::Command::new("rundll32.exe");
+                #[cfg(target_os = "windows")]
+                cmd.arg("url.dll,FileProtocolHandler");
+                #[cfg(not(target_os = "windows"))]
+                let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                });
+                cmd.arg(url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+            } else {
+                let exe = if cfg!(target_os = "macos") && player == "vlc" {
+                    "/Applications/VLC.app/Contents/MacOS/VLC"
+                } else {
+                    &player
+                };
+                std::process::Command::new(exe)
+                    .arg(r["playlist"].as_str().context("missing playlist")?)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+            };
+            if let Err(e) = launch {
+                let _ = request(&dir, &Action::Close);
+                bail!("cannot start player: {e}")
+            }
+            return Ok(json!({"playing":r["id"]}));
+        }
+    };
+    request(&dir, &act)
+}
+pub fn main_cli(alias: bool) {
+    let c = if alias {
+        Cli::parse_from(
+            ["ptvr", "node", "run", "--relay"]
+                .map(std::ffi::OsString::from)
+                .into_iter()
+                .chain(std::env::args_os().skip(1)),
+        )
+    } else {
+        Cli::parse()
+    };
+    let compact = c.json;
+    match invoke(c) {
+        Ok(v) if !v.is_null() => {
+            if compact {
+                println!("{v}")
+            } else {
+                println!("{v:#}")
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("ptvr: {e:#}");
+            std::process::exit(1)
+        }
+    }
+}
