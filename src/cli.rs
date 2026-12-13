@@ -45,7 +45,7 @@ enum Cmd {
         q: String,
         #[arg(long, default_value = "")]
         tag: String,
-        #[arg(long)]
+        #[arg(long,value_parser=capture::projection)]
         projection: Option<u16>,
     },
     Watch {

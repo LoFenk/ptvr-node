@@ -65,9 +65,9 @@ impl Info {
         ensure!(
             matches!(
                 (self.projection, self.layout.as_str()),
-                (360, "mono") | (180, "mono" | "sbs-lr")
+                (0 | 360, "mono") | (180, "mono" | "sbs-lr")
             ),
-            "expected 360 mono, 180 mono, or 180 sbs-lr"
+            "expected flat mono, 360 mono, 180 mono, or 180 sbs-lr"
         );
         Ok(())
     }

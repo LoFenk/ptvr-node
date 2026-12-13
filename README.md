@@ -41,11 +41,11 @@ ptvr stream stop
 ptvr node stop
 ~~~
 
-The default player uses WebGL 2, native HLS if available and otherwise bundled hls.js light 1.6.13. Choose `--player vlc`, `--player ffplay` or `--player url` for other playback. URL mode returns a temporary loopback playlist and player URL. Protect both as bearer credentials. The desktop Panorama view uses the left eye of stereo content. VLC and FFplay open the encoded layout directly.
+The browser player uses a regular video element for flat feeds and WebGL 2 for panoramic feeds. It uses native HLS when available or bundled hls.js light 1.6.13. Choose `--player vlc`, `--player ffplay` or `--player url` for other playback. URL mode returns a temporary loopback playlist and player URL. Protect both as bearer credentials. The desktop panoramic view uses the left eye of stereo content. VLC and FFplay open the encoded layout directly.
 
 ## Inspect a public manifest
 
-Use `ptvr --json stream manifest "$STREAM_ID" > announcement.json` on a connected receiver. This exports the public stream ID, publisher ID, protobuf-encoded Ed25519 public key, exact signed message and signature. The last three fields are hexadecimal. Metadata inside the message is public. The export contains no private key, session URL or media decryption key. The [ledger replay test](../ptvr-ledger/README.md) independently verifies the signature and stream ID before using the encoded sizes and ciphertext hashes of a complete fragment pair.
+Use `ptvr --json stream manifest "$STREAM_ID" > announcement.json` on a connected receiver. This exports the public stream ID, publisher ID, protobuf-encoded Ed25519 public key, exact signed message and signature. The last three fields are hexadecimal. Metadata inside the message is public. The export contains no private key, session URL or media decryption key. The [ledger replay test](https://github.com/LoFenk/ptvr-ledger) independently verifies the signature and stream ID before using the encoded sizes and ciphertext hashes of a complete fragment pair.
 
 ## Leave a computer relaying
 
@@ -73,7 +73,24 @@ Byte units are decimal. Limits apply to requested and sent media payloads includ
 
 ## Camera and file input
 
-Run `ptvr devices` locally. Select a pre-stitched equirectangular source. Replace `--test-pattern` with one of the following.
+To try the built-in cameras on a trusted LAN, run this on each laptop. The test grant lets new viewers start watching. This listens on all IPv4 interfaces.
+
+~~~sh
+ptvr node run --init --lan --listen /ip4/0.0.0.0/udp/0/quic-v1 --test-credit 1GB
+~~~
+
+In a second terminal run `ptvr devices`. Use a camera from `video_inputs`. For example, this command publishes a silent laptop webcam on Linux. Replace the input and title on each machine. The camera is public to connected peers.
+
+~~~sh
+ptvr stream start --camera /dev/video0 --title "Desk" --projection flat --width 1280 --mbps 3 --confirm-live
+ptvr search --projection flat
+ptvr watch "$OTHER_LAPTOP_STREAM_ID" --max-spend 500MB --yes
+ptvr stream stop
+~~~
+
+The flat projection uses the wire value `0` with `mono` layout. It preserves the source display aspect ratio and pads to a 16:9 frame. It also works with `--test-pattern` and `--file`. For 180° or 360° use a pre-stitched equirectangular source. Older nodes reject flat listings.
+
+Choose a source from the following examples. Microphones are optional.
 
 | Input | Example |
 | --- | --- |
@@ -101,4 +118,7 @@ python3 -B tests/swarm.py
 python3 -B tests/benchmark.py
 ~~~
 
-The Python tests need built release binaries, FFmpeg and loopback sockets. On a Mac, prefix the benchmark with `PTVR_ENCODER=videotoolbox` to use the hardware encoder. The browser test uses Node.js, playwright-core 1.55.0 and a local Chromium-family executable specified by `CHROME_PATH`. Run `node tests/player.cjs`. It creates disposable profiles and checks all three layouts.
+The Python tests need built release binaries, FFmpeg and loopback sockets. On a Mac, prefix the benchmark with `PTVR_ENCODER=videotoolbox` to use the hardware encoder. The browser test uses Node.js, playwright-core 1.55.0 and a local Chromium-family executable specified by `CHROME_PATH`. Run `node tests/player.cjs`. It creates disposable profiles and checks all four formats.
+
+- `python3 -B tests/webcam.py` on macOS or Linux uses a simulated 4:3 camera with the real encoder, two loopback profiles and FFprobe. It verifies that the decoded picture has the expected side bars and the feed has no audio track.
+- `python3 -B tests/lan.py /path/to/linux-x64/ptvr` uses two disposable Docker containers on a dedicated bridge. Have an amd64 `debian:bookworm-slim` image cached. The test uses host FFmpeg to create media and substitutes those fragments for actual cameras. Both peers must discover one another via multicast, search for a flat listing, receive the other feed intact and retire both listings. No hardware is exposed to the containers.

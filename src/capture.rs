@@ -10,7 +10,8 @@ pub struct Start {
     pub description: String,
     #[arg(long = "tag")]
     pub tags: Vec<String>,
-    #[arg(long, default_value_t = 360)]
+    /// Choose flat for a conventional camera, or 180/360 for a panorama.
+    #[arg(long, default_value = "360",value_parser=projection)]
     pub projection: u16,
     #[arg(long, default_value = "mono")]
     pub layout: String,
@@ -31,15 +32,86 @@ pub struct Start {
     #[arg(long)]
     pub confirm_live: bool,
 }
+pub fn projection(s: &str) -> Result<u16, String> {
+    match s {
+        "flat" | "0" => Ok(0),
+        "180" => Ok(180),
+        "360" => Ok(360),
+        _ => Err("choose flat, 180 or 360".into()),
+    }
+}
+
+// AVFoundation mixes screen-capture entries and cameras in the video list.
+// Only present camera candidates. Never silently fall back to screen capture.
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+fn video_inputs(list: &str, mac: bool) -> Vec<Value> {
+    let mut video = false;
+    let mut cameras = Vec::new();
+    for line in list.lines() {
+        let Some((_, details)) = line.split_once("] ") else {
+            continue;
+        };
+        if mac {
+            if details.contains("AVFoundation video devices:") {
+                video = true;
+                continue;
+            }
+            if details.contains("AVFoundation audio devices:") {
+                video = false;
+                continue;
+            }
+            if !video {
+                continue;
+            }
+            let Some((id, label)) = details.strip_prefix('[').and_then(|s| s.split_once("] "))
+            else {
+                continue;
+            };
+            let label = label.trim();
+            if id.parse::<u32>().is_ok()
+                && !label.is_empty()
+                && !label.to_ascii_lowercase().contains("screen")
+                && !label.contains(':')
+            {
+                // Prefer the name on macOS. Device indices can change when
+                // another camera is unplugged, even becoming a screen index.
+                cameras.push(json!({"id":label,"name":label}));
+            }
+        } else if let Some(name) = details
+            .trim()
+            .strip_suffix(" (video)")
+            .and_then(|s| s.strip_prefix('"'))
+            .and_then(|s| s.strip_suffix('"'))
+            && !name.is_empty()
+            && !name.contains(':')
+            && !name.to_ascii_lowercase().contains("screen")
+        {
+            cameras.push(json!({"id":name,"name":name}));
+        }
+    }
+    cameras
+}
+
 pub fn devices() -> Result<Value> {
     #[cfg(target_os = "linux")]
     {
-        let paths = std::fs::read_dir("/dev")?
+        let mut paths = std::fs::read_dir("/dev")?
             .flatten()
             .filter(|d| d.file_name().to_string_lossy().starts_with("video"))
             .map(|e| e.path())
             .collect::<Vec<_>>();
-        return Ok(json!({"cameras":paths,"audio":"ALSA device names, e.g. default"}));
+        paths.sort();
+        let inputs = paths
+            .iter()
+            .filter_map(|path| {
+                let file = path.file_name()?.to_str()?;
+                file.strip_prefix("video")?.parse::<u32>().ok()?;
+                let name = std::fs::read_to_string(format!("/sys/class/video4linux/{file}/name"))
+                    .unwrap_or_default();
+                Some(json!({"id":path,"name":name.trim()}))
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"cameras":paths,"video_inputs":inputs,"audio":"ALSA device names, e.g. default"}))
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
@@ -63,8 +135,10 @@ pub fn devices() -> Result<Value> {
                     "dummy"
                 },
             ])
-            .output()?;
-        Ok(json!({"devices":String::from_utf8_lossy(&out.stderr)}))
+            .output()
+            .context("Cannot find FFmpeg. Install FFmpeg on PATH and restart the app.")?;
+        let list = String::from_utf8_lossy(&out.stderr);
+        Ok(json!({"devices":list,"video_inputs":video_inputs(&list,cfg!(target_os="macos"))}))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     bail!("capture unavailable")
@@ -105,12 +179,22 @@ fn prepare(a: &Start) -> Result<(Info, Command)> {
         layout: a.layout.clone(),
     };
     info.check()?;
-    let h = if a.projection == 180 && a.layout == "mono" {
-        a.width
-    } else {
-        a.width / 2
+    let w = a.width;
+    let h = match (a.projection, a.layout.as_str()) {
+        (0, _) => w * 9 / 16,
+        (180, "mono") => w,
+        _ => w / 2,
     };
-    ensure!(h <= 1920, "mono 180 needs --width 1920 or smaller");
+    ensure!(h <= 2160, "mono 180 needs --width 1920 or smaller");
+    let filter = if a.projection == 0 {
+        // Preserve display aspect including non-square source pixels. Use even
+        // dimensions for YUV420 and pad conventional cameras to a 16:9 frame.
+        format!(
+            "fps=30,scale=w='max(2,2*trunc(min({w},{h}*dar)/2))':h='max(2,2*trunc(min({h},{w}/dar)/2))',setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+        )
+    } else {
+        format!("fps=30,scale={w}:{h},setsar=1")
+    };
     let mut cmd = Command::new("ffmpeg");
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
@@ -200,22 +284,18 @@ fn prepare(a: &Start) -> Result<(Info, Command)> {
         "qsv" => "h264_qsv",
         _ => bail!("unknown encoder"),
     };
-    cmd.args([
-        "-map",
-        "0:v:0",
-        "-map",
-        if a.test_pattern || (cfg!(target_os = "linux") && a.mic.is_some() && a.file.is_none()) {
+    cmd.args(["-map", "0:v:0"]);
+    if a.camera.is_some() && a.mic.is_none() {
+        cmd.arg("-an");
+    } else {
+        let audio = if a.test_pattern || (cfg!(target_os = "linux") && a.mic.is_some()) {
             "1:a:0"
         } else {
             "0:a:0?"
-        },
-        "-vf",
-        &format!("fps=30,scale={}:{h},setsar=1", a.width),
-        "-c:v",
-        encoder,
-        "-pix_fmt",
-        "yuv420p",
-    ]);
+        };
+        cmd.args(["-map", audio]);
+    }
+    cmd.args(["-vf", &filter, "-c:v", encoder, "-pix_fmt", "yuv420p"]);
     if encoder == "libx264" {
         cmd.args([
             "-preset",
@@ -327,7 +407,7 @@ impl Engine {
         let mut child = cmd
             .current_dir(dir.path())
             .spawn()
-            .context("FFmpeg could not start")?;
+            .context("FFmpeg could not start. Install FFmpeg on PATH and restart PeerTubeVR.")?;
         s.capture = Some(Running {
             id: id.clone(),
             stop: Some(tx),
@@ -347,7 +427,7 @@ impl Engine {
                     tokio::select! {
                         biased;
                         _ = &mut rx => break,
-                        status = child.wait() => bail!("FFmpeg stopped ({}), check input and encoder", status?),
+                        status = child.wait() => bail!("FFmpeg stopped ({}). Check camera permission, close other camera apps and verify the input and encoder.", status?),
                         _ = timer.tick() => {}
                     }
                     ensure!(Instant::now() < deadline, "capture stalled");
@@ -392,5 +472,83 @@ impl Engine {
             let _ = finished.send(true);
         });
         Ok(json!({"id":id,"state":"starting","visibility":"public"}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct CaptureArgs {
+        #[command(flatten)]
+        start: Start,
+    }
+
+    #[test]
+    fn only_video_devices_are_offered_as_webcams() {
+        let mac = "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+                   [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+                   [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+                   [AVFoundation indev @ 0x1] AVFoundation audio devices:\n\
+                   [AVFoundation indev @ 0x1] [0] Built-in Microphone";
+        assert_eq!(
+            video_inputs(mac, true),
+            vec![json!({"id":"FaceTime HD Camera","name":"FaceTime HD Camera"})]
+        );
+        let windows = r#"[dshow @ 0001] "Integrated Webcam" (video)
+[dshow @ 0001] "Screen Capturer" (video)
+[dshow @ 0001] Alternative name "@device_pnp_"
+[dshow @ 0001] "Internal Microphone" (audio)"#;
+        assert_eq!(
+            video_inputs(windows, false),
+            vec![json!({"id":"Integrated Webcam","name":"Integrated Webcam"})]
+        );
+    }
+
+    #[test]
+    fn flat_camera_is_opt_in_and_silent_by_default() {
+        let camera = if cfg!(any(target_os = "macos", windows)) {
+            "Integrated Webcam"
+        } else {
+            "/dev/video0"
+        };
+        let mut a = CaptureArgs::parse_from([
+            "capture",
+            "--camera",
+            camera,
+            "--title",
+            "Desk",
+            "--projection",
+            "flat",
+            "--width",
+            "1280",
+            "--mbps",
+            "3",
+        ])
+        .start;
+        assert!(prepare(&a).is_err());
+        a.confirm_live = true;
+        let (info, cmd) = prepare(&a).unwrap();
+        assert_eq!(info.projection, 0);
+        let args = cmd
+            .as_std()
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(args.contains(&"-an"));
+        assert!(args.iter().any(|s| s.contains("pad=1280:720:")));
+        let input = if cfg!(target_os = "macos") {
+            "Integrated Webcam:none"
+        } else if cfg!(windows) {
+            "video=Integrated Webcam"
+        } else {
+            "/dev/video0"
+        };
+        assert!(args.contains(&input));
+        a.layout = "sbs-lr".into();
+        assert!(prepare(&a).is_err());
+        assert!(projection("90").is_err());
     }
 }

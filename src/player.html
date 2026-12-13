@@ -5,7 +5,7 @@
 <title>PeerTubeVR · Live</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#090e15;color:#f0f5fa;font:16px system-ui,sans-serif}
-main{height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+main{height:100dvh;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto}
 header,footer{display:flex;align-items:center;gap:16px;padding:14px 22px;flex-wrap:wrap;background:#101822}
 header strong{letter-spacing:-.04em;font-size:21px} #state{margin-left:auto;color:#77e6cc}
 button{font:inherit;color:inherit;background:#233341;border:0;border-radius:7px;min-height:42px;padding:0 16px}
@@ -13,6 +13,9 @@ button:hover{background:#344c5d}button:focus-visible,canvas:focus-visible{outlin
 #stop{background:#602d39;color:#ffdfdf;margin-left:auto}#tips,header span{font-size:14px;color:#bbcbd9}
 canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
 video{display:none}
+main[data-degrees="0"] :is(canvas,#center,#tips){display:none}
+main[data-degrees="0"] video{display:block;grid-row:2;width:100%;height:100%;min-width:0;min-height:0;object-fit:contain;background:#05080c}
+main[data-degrees="0"] footer{grid-row:3}
 @media(max-width:750px){#tips{display:none}header,footer{padding:10px;gap:8px}button{font-size:14px;padding:0 10px}#state{width:100%}}
 </style>
 <main data-degrees="PROJECTION_DEGREES" data-stereo="STEREO_FLAG">

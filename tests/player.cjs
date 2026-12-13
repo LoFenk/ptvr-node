@@ -1,4 +1,4 @@
-// Test the actual CLI -> local HLS -> WebGL path with a disposable pair of peers.
+// Test the actual CLI -> local HLS -> flat video or WebGL path with a disposable pair of peers.
 const {chromium} = require('playwright-core')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -27,28 +27,35 @@ async function test(){
   const publisher=await node('publisher','--test-credit','1GB')
   await node('viewer','--peer',publisher)
   browser=await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true,args:['--enable-unsafe-swiftshader','--no-first-run','--disable-background-networking']})
-  for(const [projection,layout] of [['360','mono'],['180','mono'],['180','sbs-lr']]){
+  for(const [projection,layout] of [['flat','mono'],['360','mono'],['180','mono'],['180','sbs-lr']]){
    const page=await browser.newPage({viewport:{width:1120,height:660}})
    const errors=[]
    page.on('pageerror',err=>errors.push(err.message))
    page.on('console',msg=>{if(msg.type()==='error')console.error(msg.text())})
    const {id}=run('publisher','stream','start','--title','Lab video','--projection',projection,'--layout',layout,'--width','960','--mbps','2','--test-pattern','--confirm-live')
-   await until(()=>run('viewer','stream','list').streams.find(s=>s.id===id&&s.segments>=4))
+   await until(()=>run('viewer','search','--projection',projection).streams.find(s=>s.id===id&&s.segments>=4))
    const {player}=run('viewer','watch',id,'--max-spend','50MB','--player','url','--yes')
    await page.goto(player)
    try{
     await page.waitForFunction(()=>document.querySelector('#state').textContent==='Live'&&document.querySelector('video').videoWidth>0,null,{timeout:18000})
     const time=await page.locator('video').evaluate(v=>v.currentTime)
-    await page.mouse.move(370,270);await page.mouse.down();await page.mouse.move(600,320,{steps:10});await page.mouse.up()
-    await page.locator('#center').click()
+    if(projection==='flat'){
+     assert(await page.locator('video').isVisible())
+     assert(await page.locator('canvas').isHidden())
+     assert(await page.locator('#center').isHidden())
+     assert.deepEqual(await page.locator('video').evaluate(v=>[v.videoWidth,v.videoHeight]),[960,540])
+    }else{
+     await page.mouse.move(370,270);await page.mouse.down();await page.mouse.move(600,320,{steps:10});await page.mouse.up()
+     await page.locator('#center').click()
+    }
     await pause(2600)
     assert(await page.locator('video').evaluate(v=>v.currentTime)>time+1)
-    assert.equal(await page.locator('canvas').evaluate(c=>c.getContext('webgl2').getError()),0)
+    if(projection!=='flat')assert.equal(await page.locator('canvas').evaluate(c=>c.getContext('webgl2').getError()),0)
     assert.deepEqual(errors,[])
     await page.screenshot({path:path.join(process.env.PTVR_TEST_OUTPUT||dir,projection+layout+'.png')})
     await page.locator('#stop').click()
     await until(()=>run('viewer','status').viewing===null)
-    console.log('PASS browser playback, look, recenter and stop',projection,layout)
+    console.log('PASS browser playback and stop',projection,layout)
    }catch(e){
     console.error('Player state',await page.locator('#state').innerText(),errors)
     throw e

@@ -132,8 +132,12 @@ pub async fn run(
                 }
                 SwarmEvent::Behaviour(NetworkEvent::Discovery(mdns::Event::Discovered(peers))) => {
                     for (id, addr) in peers {
-                        if id != node.me && !swarm.is_connected(&id) {
-                            let _ = swarm.dial(addr.with(libp2p::multiaddr::Protocol::P2p(id)));
+                        // mDNS already includes the peer ID. A second /p2p
+                        // component makes the address unusable by QUIC.
+                        if id != node.me && !swarm.is_connected(&id)
+                            && let Ok(target) = addr.with_p2p(id)
+                        {
+                            let _ = swarm.dial(target);
                         }
                     }
                 }

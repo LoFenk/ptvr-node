@@ -1,8 +1,9 @@
 'use strict';
 const $ = s => document.querySelector(s);
 const video = $('video'), canvas = $('canvas'), statusText = $('#state');
+const flat = $('main').dataset.degrees === '0';
 const half = $('main').dataset.degrees === '180', stereo = $('main').dataset.stereo === 'true';
-$('#mode').textContent = (half ? '180°' : '360°') + (stereo ? ' · Left eye' : ' · Mono');
+$('#mode').textContent = flat ? '2D video' : (half ? '180°' : '360°') + (stereo ? ' · Left eye' : ' · Mono');
 let player, closed=false;
 function end(reason='Stopped') {
   if(closed)return;
@@ -18,7 +19,7 @@ function end(reason='Stopped') {
 }
 $('#stop').onclick=()=>end();
 window.addEventListener('pagehide',()=>end());
-function start() {
+function panorama() {
   const gl=canvas.getContext('webgl2',{alpha:false, antialias:false,depth:false});
   if (!gl) throw Error('WebGL 2 is unavailable. Select VLC or FFplay.');
   const program=gl.createProgram();
@@ -93,6 +94,10 @@ function start() {
   };
   new ResizeObserver(draw).observe(canvas);
   $('#center').onclick=()=>{yaw=pitch=0;zoom=1;draw();};
+  return tick;
+}
+function start() {
+  const tick = flat ? null : panorama();
   $('#sound').onclick=()=>{video.muted=!video.muted;$('#sound').textContent=video.muted?'Unmute':'Mute';video.play().catch(()=>{});};
   $('#full').onclick=async()=>{if(document.fullscreenElement)await document.exitFullscreen();else await $('main').requestFullscreen();};
   document.onfullscreenchange=()=>{$('#full').textContent=document.fullscreenElement?'Exit fullscreen':'Fullscreen';};
@@ -109,6 +114,6 @@ function start() {
     player.loadSource('live.m3u8');
     player.attachMedia(video);
   }else throw Error('This browser cannot play the live stream.');
-  tick();
+  tick?.();
 }
 try{start();}catch(e){end(e.message);}
