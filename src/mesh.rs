@@ -14,6 +14,7 @@ mod behaviour {
     #[behaviour(prelude = "libp2p::swarm::derive_prelude")]
     pub(super) struct Network {
         pub(super) rpc: cbor::Behaviour<Request, Reply>,
+        pub(super) speed: cbor::Behaviour<speed::Probe, speed::Response>,
         pub(super) discovery: Toggle<mdns::tokio::Behaviour>,
         pub(super) limits: libp2p::connection_limits::Behaviour,
     }
@@ -23,6 +24,7 @@ use behaviour::{Network, NetworkEvent};
 pub(crate) enum Command {
     Dial(Multiaddr),
     Ask(PeerId, Request, oneshot::Sender<Reply>),
+    Probe(PeerId, bool, speed::Probe, oneshot::Sender<speed::Response>),
     Respond(rr::ResponseChannel<Reply>, Reply),
 }
 
@@ -63,6 +65,7 @@ pub async fn run(
         .with_quic()
         .with_behaviour(|_| Network {
             rpc,
+            speed: speed::protocol(),
             discovery: discovery.into(),
             limits,
         })?
@@ -72,7 +75,10 @@ pub async fn run(
     let mut redial = tokio::time::interval(Duration::from_secs(10));
     let mut tick = tokio::time::interval(Duration::from_millis(900));
     let mut pending = HashMap::new();
+    let mut probes = HashMap::new();
     let mut discovery = HashMap::new();
+    let mut legacy = HashMap::<PeerId, Instant>::new();
+    let meter_loopback = node.lock().meter_loopback;
     ensure!(seeds.len() <= 64, "too many bootstrap addresses");
     let mut seeds = seeds;
     loop {
@@ -87,11 +93,14 @@ pub async fn run(
             }
             _ = tick.tick() => {
                 node.prune();
+                node.lock().tests.expire();
+                legacy.retain(|_,time|time.elapsed()<Duration::from_secs(20));
                 let peers: Vec<_> = swarm.connected_peers().copied().collect();
                 for peer in peers {
-                    if !discovery.values().any(|&p| p == peer) {
-                        let request = swarm.behaviour_mut().rpc.send_request(&peer, Request::List);
-                        discovery.insert(request, peer);
+                    if !discovery.values().any(|&(p,_)| p == peer) {
+                        let query = if legacy.contains_key(&peer) { Request::List } else { Request::Directory };
+                        let request = swarm.behaviour_mut().rpc.send_request(&peer, query);
+                        discovery.insert(request,(peer,Instant::now()));
                     }
                 }
             }
@@ -113,6 +122,12 @@ pub async fn run(
                 Command::Respond(channel, reply) => {
                     let _ = swarm.behaviour_mut().rpc.send_response(channel, reply);
                 }
+                Command::Probe(peer, lan, request, tx) => {
+                    if !tx.is_closed() && swarm.is_connected(&peer) && node.lock().local(&peer)==lan {
+                        let id = swarm.behaviour_mut().speed.send_request(&peer, request);
+                        probes.insert(id, (peer, tx));
+                    }
+                }
             },
             event = swarm.select_next_some() => match event {
                 SwarmEvent::NewListenAddr { address, .. } => {
@@ -124,22 +139,57 @@ pub async fn run(
                     let addr = format!("{address}/p2p/{}", node.me);
                     node.lock().listeners.retain(|a| *a != addr);
                 }
-                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                    node.lock().peers.insert(peer_id);
+                SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                    let local=routes::is_local(endpoint.get_remote_address(),meter_loopback);
+                    let mut state=node.lock();
+                    state.peers.insert(peer_id);
+                    let link=state.links.entry(peer_id).or_default();
+                    for old in link.connected(connection_id,local) {
+                        swarm.close_connection(old);
+                    }
                 }
-                SwarmEvent::ConnectionClosed { peer_id, num_established:0, .. } => {
-                    node.lock().peers.remove(&peer_id);
+                SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                    let mut state=node.lock();
+                    if let Some(link)=state.links.get_mut(&peer_id) {link.closed(connection_id);}
+                    if num_established==0 {
+                        probes.retain(|_,(p,_)| *p!=peer_id);
+                        state.tests.disconnected(peer_id);
+                        state.peers.remove(&peer_id);
+                        state.links.remove(&peer_id);
+                        // A reconnect may be on a different network. Wait for
+                        // that connection's directory before using any offers.
+                        for route in state.routes.values_mut() {
+                            route.via.remove(&peer_id);
+                        }
+                        discovery.retain(|_,(p,_)| *p!=peer_id);
+                        legacy.remove(&peer_id);
+                    }
                 }
                 SwarmEvent::Behaviour(NetworkEvent::Discovery(mdns::Event::Discovered(peers))) => {
                     for (id, addr) in peers {
                         // mDNS already includes the peer ID. A second /p2p
                         // component makes the address unusable by QUIC.
-                        if id != node.me && !swarm.is_connected(&id)
+                        if id != node.me && !node.lock().local(&id)
+                            && routes::is_local(&addr,meter_loopback)
                             && let Ok(target) = addr.with_p2p(id)
                         {
                             let _ = swarm.dial(target);
                         }
                     }
+                }
+                SwarmEvent::Behaviour(NetworkEvent::Speed(rr::Event::Message { peer, message, .. })) => match message {
+                    Message::Request { request, channel, .. } => {
+                        let response = node.answer_probe(peer, request);
+                        let _ = swarm.behaviour_mut().speed.send_response(channel, response);
+                    }
+                    Message::Response { request_id, response } => {
+                        if let Some((expected,tx)) = probes.remove(&request_id) && peer == expected {
+                            let _ = tx.send(response);
+                        }
+                    }
+                },
+                SwarmEvent::Behaviour(NetworkEvent::Speed(rr::Event::OutboundFailure { request_id, .. })) => {
+                    probes.remove(&request_id);
                 }
                 SwarmEvent::Behaviour(NetworkEvent::Rpc(rr::Event::Message { peer, message, .. })) => match message {
                     Message::Request { request, channel, .. } => {
@@ -158,16 +208,44 @@ pub async fn run(
                     Message::Response { request_id, response } => {
                         if let Some(tx) = pending.remove(&request_id) {
                             let _ = tx.send(response);
-                        } else if discovery.remove(&request_id) == Some(peer)
-                            && let Reply::Listings(cards) = response {
-                            for card in cards.into_iter().take(33) {
+                        } else if let Some((expected,started))=discovery.remove(&request_id)
+                            && expected==peer {
+                            let (cards,local,speed_test)=match response {
+                                Reply::Directory{cards,local,income,speed_test} => {
+                                    let _=node.db().sync_income(peer,income);
+                                    (cards,local,speed_test)
+                                }
+                                // Legacy peers cannot honor a signed free LAN receipt.
+                                Reply::Listings(cards) if !node.lock().local(&peer) => (cards,Vec::new(),false),
+                                _=>continue
+                            };
+                            let cards:Vec<_>=cards.into_iter().take(33).collect();
+                            let advertised:HashSet<_>=cards.iter().map(Card::id).collect();
+                            {
+                                let mut state=node.lock();
+                                let Some(link)=state.links.get_mut(&peer) else { continue };
+                                link.rtt(started.elapsed());
+                                link.speed_test=speed_test;
+                                link.local_streams=local.into_iter().take(33).filter(|id|advertised.contains(id)).collect();
+                                // A complete directory supersedes the previous one. Stop
+                                // using a paused relay immediately, even before its TTL.
+                                for (id, route) in &mut state.routes {
+                                    if !advertised.contains(id) { route.via.remove(&peer); }
+                                }
+                            }
+                            for card in cards {
                                 let _ = node.learn(peer, card);
                             }
                         }
                     }
                 },
                 SwarmEvent::Behaviour(NetworkEvent::Rpc(rr::Event::OutboundFailure { request_id, .. })) => {
-                    discovery.remove(&request_id);
+                    if let Some((peer,_))=discovery.remove(&request_id)
+                        && swarm.is_connected(&peer) {
+                        // Fall back only for older peers that cannot decode Directory.
+                        if let Some(link)=node.lock().links.get(&peer)
+                            && !link.has_sample() { legacy.insert(peer, Instant::now()); }
+                    }
                     if let Some(tx) = pending.remove(&request_id) {
                         let _ = tx.send(Reply::Error("peer did not respond".into()));
                     }

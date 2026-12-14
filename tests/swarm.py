@@ -45,16 +45,24 @@ def shutdown(home):
     run(home,"node","stop")
     next(p for h,p in reversed(nodes) if h==home).wait(timeout=5)
 
-def expect_gone(url):
+def expect_gone(url, reason=None):
     try:
         get(url)
         raise AssertionError("unexpected playback access")
     except HTTPError as e:
         assert e.code==410
+        if reason:
+            assert e.headers.get("x-ptvr-reason") == reason, e.headers
+
+def metered(home, *args):
+    # Exercise the paid internet protocol while keeping tests on loopback.
+    return launch(home, "--meter-loopback", *args)
 
 def main(root):
+    help_text = sp.check_output([BIN, "watch", "--help"], text=True)
+    assert "--player" not in help_text
     pub,relay,v1,v2 = [root/i for i in ("pub","relay","viewer1","viewer2")]
-    a = launch(pub,"--test-credit","100MB")
+    a = metered(pub,"--test-credit","100MB")
     if os.name=="posix":
         for item in (pub,pub/"identity.key",pub/"api.json",pub/"node.sqlite"):
             assert item.stat().st_mode & 0o077 == 0, item
@@ -72,26 +80,38 @@ def main(root):
             raise AssertionError("admin request should have been rejected")
         except HTTPError as err:
             assert err.code == 401
-    b = launch(relay,"--relay","--peer",a)
-    launch(v1,"--peer",b)
-    launch(v2,"--peer",b)
+    b = metered(relay,"--relay","--peer",a)
+    metered(v1,"--peer",b)
+    metered(v2,"--peer",b)
     assert len(run(v1,"status")["peers"])==1
     run(pub,"wallet","nickname","FerryCam")
     stream = run(pub,"stream","start","--title","Harbour","--description","Test crossing","--tag","Toronto","--test-pattern","--width","960","--mbps","1","--projection","180","--layout","sbs-lr","--confirm-live")["id"]
+    assert not run(pub, "stream", "stop", "--capture", capture["id"])["stopped"]
+    assert run(pub, "status")["capture_id"] == stream
+    for active in [pub,relay]:
+        assert not run(active,"node","stop","--if-idle")["stopping"]
     def live(h):
         rows=run(h,"search","FerryCam","--tag","toronto","--projection","180")["streams"]
         return rows and rows[0]["segments"]>=3
     wait(lambda:live(v1) and live(v2))
     assert not run(v1,"search","Toronto","--tag","tor")["streams"]
     def start(h,budget):
-        info=run(h,"watch",stream,"--max-spend",budget,"--player","url","--yes")
-        assert info["layout"]=="sbs-lr"
+        info=run(h,"watch",stream,"--max-spend",budget,"--yes")
+        assert info["layout"]=="sbs-lr" and info["title"]==("Harbour" if h in (v1,v2) else "Later")
+        assert "player" not in info and run(h,"playback")==info
+        status=run(h,"status")
+        assert status["playback_id"]==info["session"] and "playlist" not in status
         return info["playlist"]
     url=start(v1,"1B")
+    assert not run(v1,"node","stop","--if-idle")["stopping"]
+    old = run(v1, "status")["playback_id"]
+    url = start(v1, "1B")
+    assert not run(v1, "close", "--session", old)["closed"]
+    expect_gone(url.rsplit("/",1)[0]+"/player")
     before=run(v1,"status")["downloaded"]
     path=url.rsplit("/",1)[0]+"/"
     parts=[x for x in get(url).decode().splitlines() if x.endswith(".m4s")]
-    expect_gone(path+parts[-1])
+    expect_gone(path+parts[-1], "limit")
     assert run(v1,"status")["downloaded"]==before
     expected=0
     for viewer in [v1,v2]:
@@ -119,12 +139,12 @@ def main(root):
     # the Quest node using the same Rust wire protocol, without an Android UI.
     for h in [v1,v2,relay,pub]:
         shutdown(h)
-    new_addr=launch(pub)
+    new_addr=metered(pub,"--test-credit","0B")
     issuer=new_addr.split("/")[-1]
     assert issuer==a.split("/")[-1]
-    launch(relay,"--relay","--peer",new_addr)
+    metered(relay,"--relay","--peer",new_addr)
     receiver=root/"headset"
-    launch(receiver,"--peer",new_addr)
+    metered(receiver,"--peer",new_addr)
     device=run(receiver,"status")["wallet"]
     wait(lambda: all(issuer in run(home,"status")["peers"] for home in [receiver,relay]))
     def funds(h):
@@ -134,7 +154,8 @@ def main(root):
     wait(lambda: any(s["segments"]>=3 for s in run(receiver,"search","Later")["streams"]))
     url=start(receiver,"1MB")
     target=url.rsplit("/",1)[0]+"/"+[x for x in get(url).decode().splitlines() if x.endswith(".m4s")][-1]
-    expect_gone(target)
+    expect_gone(target, "credit")
+    assert run(receiver, "status")["remaining"] == 1_000_000, "refused grant consumed session budget"
     for _ in range(2):
         r=run(relay,"wallet","allocate","--publisher",issuer,"--to",device,"--total",str(expected)+"B","--yes")
         assert r["test_bytes"]==balance-expected
@@ -144,6 +165,13 @@ def main(root):
     target=url.rsplit("/",1)[0]+"/"+[x for x in get(url).decode().splitlines() if x.endswith(".m4s")][-1]
     paid=get(target)
     assert 0 < len(paid) <= expected and funds(receiver)==expected-len(paid)
+    # Reopening a paid fragment uses its original receipt, even with a tiny
+    # new budget. Neither the wallet nor the new session pays twice.
+    retry=start(receiver,"1B")
+    again=retry.rsplit("/",1)[0]+"/"+target.rsplit("/",1)[-1]
+    assert get(again)==paid and run(receiver,"status")["remaining"]==1
+    assert funds(receiver)==expected-len(paid)
+    print("PASS refused grants preserve session budget and paid replays never charge twice")
     print("PASS API authentication, zero-credit refusal, persisted earnings, retry-safe allocation and playback with relay offline")
 
 def disposable(test):

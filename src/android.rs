@@ -16,6 +16,7 @@ pub extern "system" fn Java_live_ptvr_Viewer_serve(
         let path: String = env.get_string(&root)?.into();
         let cfg = cli::Config {
             init: true,
+            test_credit: 1_000_000_000,
             lan: true,
             listen: "/ip4/0.0.0.0/udp/0/quic-v1".into(),
             upload_limit: 1_000_000,

@@ -239,6 +239,13 @@ impl Card {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Receipt {
+    // Part of the signed message. A relay cannot turn a free request into a payment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan: bool,
+    // A local relay forwarding a remote broadcast does not earn credit.
+    // In that case the publisher is the paid seller and this is the LAN hop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     pub stream: String,
     pub seq: u64,
     pub digest: String,
@@ -262,7 +269,25 @@ pub struct Allocation {
     pub expires: u64,
 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Preview {
+    pub stream: String,
+    pub captured: u64,
+    pub digest: String,
+}
+impl Domain for Preview {
+    const NAME: &'static str = "preview";
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Thumbnail {
+    pub proof: Signed<Preview>,
+    #[serde(with = "serde_bytes")]
+    pub jpeg: Vec<u8>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum Request {
+    Directory,
+    Thumbnail(String),
     List,
     Get { stream: String, seq: u64 },
     Pay(Signed<Receipt>),
@@ -271,11 +296,22 @@ pub enum Request {
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
+    Directory {
+        cards: Vec<Card>,
+        local: Vec<String>,
+        income: u64,
+        #[serde(default)]
+        speed_test: bool,
+    },
+    Thumbnail(Thumbnail),
     Listings(Vec<Card>),
     Data(#[serde(with = "serde_bytes")] Vec<u8>),
     Key(Signed<Grant>),
     Balance(u64),
-    Allocated { total: u64, remaining: u64 },
+    Allocated {
+        total: u64,
+        remaining: u64,
+    },
     Error(String),
 }
 pub struct Stored {

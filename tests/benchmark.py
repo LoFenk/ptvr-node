@@ -5,7 +5,7 @@ import os
 import statistics
 import subprocess
 import time
-from swarm import disposable, get, launch, nodes, run, wait
+from swarm import disposable, get, metered as launch, nodes, run, wait
 
 def bench(root):
     publisher,relay,left,right=[root/i for i in ("publisher","relay","a","b")]
@@ -28,7 +28,7 @@ def bench(root):
         rows=run(h,"stream","list")["streams"]
         return rows and rows[0]["segments"]>=3
     wait(lambda: ready(left) and ready(right),35)
-    urls=[run(h,"watch",stream,"--player","url","--max-spend","100MB","--yes")["playlist"] for h in (left,right)]
+    urls=[run(h,"watch",stream,"--max-spend","100MB","--yes")["playlist"] for h in (left,right)]
     paths=[u.rsplit("/",1)[0]+"/" for u in urls]
     samples=[]
     memory=[]

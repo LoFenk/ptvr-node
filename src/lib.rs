@@ -4,6 +4,9 @@ mod capture;
 pub mod cli;
 mod control;
 mod mesh;
+mod previews;
+mod routes;
+mod speed;
 mod store;
 mod wire;
 
@@ -29,9 +32,10 @@ struct Engine {
     state: Mutex<State>,
     net: mpsc::Sender<mesh::Command>,
     /// Keep a single buyer pipeline per node to serialize payment and deduplication.
-    buying: tokio::sync::Mutex<()>,
+    buying: Arc<tokio::sync::Mutex<()>>,
     pulls: tokio::sync::Mutex<PendingPulls>,
     slots: Arc<Semaphore>,
+    preview_slots: Arc<Semaphore>,
     home: PathBuf,
     trial: u64,
     api_token: String,
@@ -51,13 +55,21 @@ struct Viewing {
     id: String,
     token: String,
     remaining: u64,
+    lan_only: bool,
     last: Instant,
     clear: HashMap<u64, Vec<u8>>,
-    paid: HashMap<u64, PeerId>,
 }
 #[derive(Default)]
 struct State {
     peers: HashSet<PeerId>,
+    links: HashMap<PeerId, routes::Link>,
+    tests: speed::Tests,
+    meter_loopback: bool,
+    previews: HashMap<String, Thumbnail>,
+    preview_attempts: HashMap<String, Instant>,
+    lan_up: u64,
+    lan_down: u64,
+    received: u64,
     listeners: Vec<String>,
     routes: HashMap<String, Route>,
     publishing: Option<Published>,
@@ -73,6 +85,18 @@ struct State {
     hits: u64,
     served: u64,
     relayed: u64,
+}
+impl State {
+    fn sources(&self, id: &str) -> Result<(Card, PeerId, Vec<PeerId>)> {
+        let r = self.routes.get(id).context("stream unknown")?;
+        ensure!(
+            !r.card.body.stopped && r.card.body.issued + 45 >= now(),
+            "stream ended"
+        );
+        let routes = self.candidates(id, r);
+        ensure!(!routes.is_empty(), "stream unreachable");
+        Ok((r.card.clone(), r.owner, routes))
+    }
 }
 impl Engine {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -135,6 +159,21 @@ impl Engine {
     }
     fn prune(&self) {
         let mut s = self.lock();
+        let State {
+            previews,
+            capture,
+            routes,
+            ..
+        } = &mut *s;
+        previews.retain(|id, t| {
+            t.fresh()
+                && (capture.as_ref().is_some_and(|c| c.id == *id)
+                    || routes
+                        .get(id)
+                        .is_some_and(|r| !r.card.body.stopped && r.card.body.issued + 45 >= now()))
+        });
+        s.preview_attempts
+            .retain(|_, t| t.elapsed() < Duration::from_secs(15));
         s.routes.retain(|id, r| {
             r.via.retain(|_, ts| *ts + 12 >= now());
             let fresh = r.card.body.issued + 45 >= now();
@@ -168,21 +207,7 @@ impl Engine {
         cards
     }
     fn sources(&self, id: &str) -> Result<(Card, PeerId, Vec<PeerId>)> {
-        let s = self.lock();
-        let r = s.routes.get(id).context("stream unknown")?;
-        ensure!(
-            !r.card.body.stopped && r.card.body.issued + 45 >= now(),
-            "stream ended"
-        );
-        let mut routes: Vec<_> = r
-            .via
-            .keys()
-            .filter(|p| s.peers.contains(*p))
-            .copied()
-            .collect();
-        routes.sort_by_key(|p| (*p == r.owner, *p));
-        ensure!(!routes.is_empty(), "stream unreachable");
-        Ok((r.card.clone(), r.owner, routes))
+        self.lock().sources(id)
     }
     fn issue(&self, from: PeerId, order: &Signed<Receipt>) -> Result<Reply> {
         let buyer = order.verify()?;
@@ -192,10 +217,17 @@ impl Engine {
             "expired receipt"
         );
         let seller = r.seller.parse::<PeerId>()?;
-        ensure!(
-            (from == buyer && seller == self.me) || (from == seller && seller != self.me),
-            "incorrect route"
-        );
+        if let Some(via) = &r.via {
+            ensure!(
+                !r.lan && seller == self.me && from != buyer && via == &from.to_string(),
+                "incorrect LAN handoff"
+            );
+        } else {
+            ensure!(
+                (from == buyer && seller == self.me) || (from == seller && seller != self.me),
+                "incorrect route"
+            );
+        }
         let key = {
             let s = self.lock();
             let p = s.publishing.as_ref().context("not live")?;
@@ -227,7 +259,17 @@ impl Engine {
                 .is_some_and(|p| !p.card.body.stopped && p.card.id() == r.stream),
             "stream ended"
         );
-        let remaining = self.db().settle(buyer, r, self.trial)?;
+        let remaining = if r.lan {
+            ensure!(state.local(&from), "LAN route changed");
+            self.db().balance(&buyer.to_string(), self.trial)?
+        } else {
+            ensure!(!state.local(&buyer), "local viewers must use free playback");
+            ensure!(
+                r.via.is_none() || !state.local(&from),
+                "handoff became local"
+            );
+            self.db().settle(buyer, r, self.trial)?
+        };
         Ok(Reply::Key(Signed::sign(
             &self.key,
             Grant {
@@ -239,6 +281,31 @@ impl Engine {
     }
     async fn serve(&self, peer: PeerId, q: Request) -> Result<Reply> {
         match q {
+            Request::Thumbnail(id) => Ok(Reply::Thumbnail(self.peer_preview(&id, peer).await?)),
+            Request::Directory => {
+                let cards = self.list();
+                let state = self.lock();
+                let local = cards
+                    .iter()
+                    .filter_map(|c| {
+                        let id = c.id();
+                        (state.local(&peer)
+                            && (state.publishing.as_ref().is_some_and(|p| p.card.id() == id)
+                                || state
+                                    .routes
+                                    .get(&id)
+                                    .is_some_and(|r| state.free_path(&id, &r.owner))))
+                        .then_some(id)
+                    })
+                    .collect();
+                let income = self.db().income(&peer.to_string())?;
+                Ok(Reply::Directory {
+                    cards,
+                    local,
+                    income,
+                    speed_test: true,
+                })
+            }
             Request::List => Ok(Reply::Listings(self.list())),
             Request::Balance(id) => {
                 ensure!(
@@ -294,7 +361,9 @@ impl Engine {
                     let end = start + cost;
                     let wait = end.saturating_duration_since(Instant::now());
                     ensure!(wait <= Duration::from_secs(8), "upload saturated");
-                    self.db().record(n, 0, s.month_limit)?;
+                    if !s.local(&peer) {
+                        self.db().record(n, 0, s.month_limit)?;
+                    }
                     s.next_upload = Some(end);
                     wait
                 };
@@ -314,16 +383,31 @@ impl Engine {
                         "stream ended"
                     );
                 }
+                if s.local(&peer) {
+                    s.lan_up += n;
+                }
                 s.served += n;
                 Ok(Reply::Data(data))
             }
             Request::Pay(receipt) => {
-                if receipt.body.seller == self.me.to_string()
+                if receipt.body.via.as_ref().unwrap_or(&receipt.body.seller) == &self.me.to_string()
                     && self.lock().routes.contains_key(&receipt.body.stream)
                 {
                     ensure!(receipt.verify()? == peer, "viewer mismatch");
                     let (_, owner, _) = self.sources(&receipt.body.stream)?;
                     ensure!(owner != peer, "invalid payment loop");
+                    {
+                        let s = self.lock();
+                        ensure!(s.relay, "relay paused");
+                        let local = s.local(&peer) && s.free_path(&receipt.body.stream, &owner);
+                        ensure!(receipt.body.lan == local, "route changed");
+                        let handoff = s.local(&peer) && !local;
+                        ensure!(receipt.body.via.is_some() == handoff, "relay hop changed");
+                        ensure!(
+                            !handoff || receipt.body.seller == owner.to_string(),
+                            "invalid handoff seller"
+                        );
+                    }
                     self.ask(owner, Request::Pay(receipt)).await
                 } else {
                     self.issue(peer, &receipt)
@@ -367,9 +451,13 @@ impl Engine {
         Ok(data)
     }
     async fn fetch(&self, peer: PeerId, id: &str, p: &Part) -> Result<Vec<u8>> {
-        let cap = self.lock().month_limit;
-        self.db()
-            .record(0, p.bytes + if p.seq == 0 { 0 } else { 16 }, cap)?;
+        {
+            let s = self.lock();
+            let n = p.bytes + if p.seq == 0 { 0 } else { 16 };
+            if !s.local(&peer) {
+                self.db().record(0, n, s.month_limit)?;
+            }
+        }
         let Reply::Data(buf) = self
             .ask(
                 peer,
@@ -383,11 +471,94 @@ impl Engine {
             bail!("bad reply")
         };
         ensure!(p.matches(&buf), "failed integrity check");
+        let mut s = self.lock();
+        s.received += buf.len() as u64;
+        if s.local(&peer) {
+            s.lan_down += buf.len() as u64;
+        }
         Ok(buf)
     }
-    pub(crate) async fn play(&self, token: &str, seq: u64) -> Result<Vec<u8>> {
-        let _hold = self.buying.lock().await;
-        let (id, previous) = {
+    async fn request_key(
+        &self,
+        owner: PeerId,
+        peer: PeerId,
+        receipt: Signed<Receipt>,
+        token: &str,
+    ) -> Result<Grant> {
+        let expected = hash(&receipt.sig);
+        let purchase = &receipt.body;
+        let bill = {
+            let s = self.lock();
+            let session = s
+                .viewing
+                .as_ref()
+                .filter(|w| w.token == token)
+                .context("session closed")?;
+            let route = s.routes.get(&purchase.stream).context("stream ended")?;
+            let local = s.free_path(&purchase.stream, &peer);
+            ensure!(
+                local == purchase.lan && s.peers.contains(&peer) && route.via.contains_key(&peer),
+                "route changed"
+            );
+            if !local {
+                ensure!(
+                    !session.lan_only
+                        && !route.via.keys().any(|p| s.free_path(&purchase.stream, p)),
+                    "LAN availability changed. Reopen the stream."
+                );
+                ensure!(
+                    purchase.via.is_some() == (peer != owner && s.local(&peer)),
+                    "relay route changed"
+                );
+                // Earnings or allocations may have changed during a slow fetch.
+                self.check_budget(session, owner, purchase.seq, purchase.bytes)?
+                    .is_none()
+            } else {
+                false
+            }
+        };
+        let Reply::Key(grant) = self.ask(peer, Request::Pay(receipt.clone())).await? else {
+            bail!("key unavailable")
+        };
+        ensure!(
+            grant.verify()? == owner
+                && grant.body.receipt == expected
+                && grant.body.sealed.len() == 80,
+            "invalid grant"
+        );
+        if bill {
+            // The confirmed payment belongs to the profile even if a player
+            // has closed or replaced its session since the request was sent.
+            self.db().spent(owner, purchase)?;
+            if let Some(w) = self.lock().viewing.as_mut().filter(|w| w.token == token) {
+                w.remaining = w.remaining.saturating_sub(purchase.bytes);
+            }
+        }
+        Ok(grant.body)
+    }
+
+    fn check_budget(
+        &self,
+        session: &Viewing,
+        owner: PeerId,
+        seq: u64,
+        bytes: u64,
+    ) -> Result<Option<PeerId>> {
+        let db = self.db();
+        let previous = db.previous_seller(owner, &session.id, seq)?;
+        if previous.is_none() {
+            ensure!(bytes <= session.remaining, "session spend limit");
+            ensure!(
+                bytes <= db.wallet(self.trial, Some(owner))?,
+                "insufficient credit"
+            );
+        }
+        Ok(previous)
+    }
+
+    pub(crate) async fn play(self: &Node, token: &str, seq: u64) -> Result<Vec<u8>> {
+        let hold = self.buying.clone().lock_owned().await;
+        let (id, card, owner, routes, free) = {
             let mut s = self.lock();
             let w = s
                 .viewing
@@ -398,33 +569,37 @@ impl Engine {
             if let Some(buf) = w.clear.get(&seq) {
                 return Ok(buf.clone());
             }
-            (w.id.clone(), w.paid.get(&seq).copied())
+            let id = w.id.clone();
+            let (card, owner, mut routes) = s.sources(&id)?;
+            let part = card.body.get(seq).context("outside live window")?;
+            let available = routes.iter().any(|p| s.free_path(&id, p));
+            let session = s.viewing.as_mut().context("session closed")?;
+            session.lan_only |= available;
+            let free = session.lan_only;
+            if free {
+                routes.retain(|p| s.free_path(&id, p));
+                ensure!(
+                    !routes.is_empty(),
+                    "LAN path unavailable. Reopen the broadcast to change networks."
+                );
+            } else if seq != 0
+                && let Some(payee) = self.check_budget(session, owner, seq, part.bytes)?
+            {
+                // A retry must name the original paid seller, even on a new
+                // session. A local last hop forwards payment to the publisher.
+                routes.retain(|p| {
+                    if s.local(p) {
+                        payee == owner
+                    } else {
+                        *p == payee
+                    }
+                });
+            }
+            (id, card, owner, routes, free)
         };
-        let (card, owner, mut routes) = self.sources(&id)?;
         let part = card.body.get(seq).context("outside live window")?;
-        if seq != 0 && previous.is_none() {
-            let s = self.lock();
-            let session = s
-                .viewing
-                .as_ref()
-                .filter(|w| w.token == token)
-                .context("session closed")?;
-            ensure!(part.bytes <= session.remaining, "session spend limit");
-        }
-        if let Some(source) = previous {
-            routes.retain(|s| *s == source)
-        }
-        let n = routes.iter().filter(|&&r| r != owner).count();
-        if n > 1 {
-            routes[..n].rotate_left(seq as usize % n);
-        }
         let mut chosen = None;
         // Keep retries bounded even if many peers advertise an unavailable route.
-        let fallback = routes.contains(&owner) && routes.first() != Some(&owner);
-        if fallback {
-            routes.truncate(1);
-            routes.push(owner);
-        }
         for peer in routes.into_iter().take(2) {
             ensure!(
                 self.lock()
@@ -433,7 +608,12 @@ impl Engine {
                     .is_some_and(|w| w.token == token),
                 "session closed"
             );
-            if let Ok(bytes) = self.fetch(peer, &id, part).await {
+            let started = Instant::now();
+            let result = self.fetch(peer, &id, part).await;
+            if let Some(link) = self.lock().links.get_mut(&peer) {
+                link.media(started.elapsed(), part.bytes, result.is_ok());
+            }
+            if let Ok(bytes) = result {
                 chosen = Some((peer, bytes));
                 break;
             }
@@ -443,43 +623,36 @@ impl Engine {
             data
         } else {
             let secret = crypto_box::SecretKey::generate(&mut rand::rngs::OsRng);
+            let handoff = !free && seller != owner && self.lock().local(&seller);
             let receipt = Signed::sign(
                 &self.key,
                 Receipt {
+                    lan: free,
+                    via: handoff.then(|| seller.to_string()),
                     stream: id.clone(),
                     seq,
                     digest: part.digest.clone(),
                     bytes: part.bytes,
-                    seller: seller.to_string(),
+                    seller: if handoff { owner } else { seller }.to_string(),
                     recipient: secret.public_key().to_bytes(),
                     expires: now() + 30,
                 },
             )?;
-            let expected = hash(&receipt.sig);
-            {
-                let mut s = self.lock();
-                let w = s
-                    .viewing
-                    .as_mut()
-                    .filter(|w| w.token == token)
-                    .context("session closed")?;
-                if previous.is_none() {
-                    ensure!(part.bytes <= w.remaining, "session spend limit");
-                    w.remaining -= part.bytes;
-                    w.paid.insert(seq, seller);
-                }
-            }
-            let Reply::Key(grant) = self.ask(seller, Request::Pay(receipt)).await? else {
-                bail!("key unavailable")
+            let grant = if free {
+                self.request_key(owner, seller, receipt, token).await?
+            } else {
+                // A disconnect of the local HTTP client must not cancel the
+                // accounting half of a payment that is already in flight.
+                let node = Arc::clone(self);
+                let session = token.to_owned();
+                tokio::spawn(async move {
+                    let _guard = hold;
+                    node.request_key(owner, seller, receipt, &session).await
+                })
+                .await??
             };
-            ensure!(
-                grant.verify()? == owner
-                    && grant.body.receipt == expected
-                    && grant.body.sealed.len() == 80,
-                "invalid grant"
-            );
             let key = secret
-                .unseal(&grant.body.sealed)
+                .unseal(&grant.sealed)
                 .map_err(|_| anyhow::anyhow!("wrong recipient"))?;
             unlock(&id, part, &data, &key)?
         };
@@ -491,7 +664,6 @@ impl Engine {
             .context("session closed")?;
         let first = card.body.parts.first().map(|p| p.seq).unwrap_or(1);
         w.clear.retain(|n, _| *n == 0 || *n >= first);
-        w.paid.retain(|n, _| *n >= first);
         w.clear.insert(seq, clear.clone());
         Ok(clear)
     }

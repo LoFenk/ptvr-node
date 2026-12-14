@@ -2,6 +2,19 @@ use super::*;
 use std::process::Stdio;
 use tokio::process::Command;
 
+mod detect;
+
+// CLI-only marker. Resolve it to a supported wire projection before submitting
+// the command, including when attached to a node from a previous build.
+const AUTO: u16 = u16::MAX;
+fn requested_projection(value: &str) -> Result<u16, String> {
+    if value == "auto" {
+        Ok(AUTO)
+    } else {
+        projection(value)
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, clap::Args)]
 pub struct Start {
     #[arg(long)]
@@ -10,8 +23,8 @@ pub struct Start {
     pub description: String,
     #[arg(long = "tag")]
     pub tags: Vec<String>,
-    /// Choose flat for a conventional camera, or 180/360 for a panorama.
-    #[arg(long, default_value = "360",value_parser=projection)]
+    /// Auto-detect cameras. Files and test patterns default to 360. Override with flat, 180 or 360.
+    #[arg(long, default_value = "auto",value_parser=requested_projection)]
     pub projection: u16,
     #[arg(long, default_value = "mono")]
     pub layout: String,
@@ -67,7 +80,11 @@ fn video_inputs(list: &str, mac: bool) -> Vec<Value> {
             else {
                 continue;
             };
-            let label = label.trim();
+            // Newer AVFoundation listings append hardware identifiers such as
+            // "  [uid:...]" to the display name. They are not part of the
+            // name accepted by FFmpeg's video:audio input syntax.
+            let label = label.split(" [uid:").next().unwrap_or_default();
+            let label = label.split(" [serial:").next().unwrap_or_default().trim();
             if id.parse::<u32>().is_ok()
                 && !label.is_empty()
                 && !label.to_ascii_lowercase().contains("screen")
@@ -90,6 +107,42 @@ fn video_inputs(list: &str, mac: bool) -> Vec<Value> {
         }
     }
     cameras
+}
+
+// Device enumeration runs on the desktop command worker. Bound it so a
+// driver which stalls or floods stderr cannot hold up Stop or window close.
+#[cfg(any(all(test, unix), target_os = "macos", target_os = "windows"))]
+async fn scan_devices(mut cmd: Command, timeout: Duration) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 256 * 1024;
+    let mut child = cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Cannot start FFmpeg. Install FFmpeg on PATH and restart the app.")?;
+    let mut output = child
+        .stderr
+        .take()
+        .context("missing device list")?
+        .take(LIMIT + 1);
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(timeout, async {
+        output.read_to_end(&mut bytes).await?;
+        ensure!(bytes.len() as u64 <= LIMIT, "FFmpeg device list too long");
+        // FFmpeg normally exits with an error after listing devices.
+        child.wait().await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Camera discovery timed out. Check permissions and refresh cameras.")
+    .and_then(|v| v);
+    if result.is_err() {
+        let _ = child.kill().await;
+    }
+    result?;
+    Ok(bytes)
 }
 
 pub fn devices() -> Result<Value> {
@@ -120,28 +173,105 @@ pub fn devices() -> Result<Value> {
         } else {
             "dshow"
         };
-        let out = std::process::Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-hide_banner",
-                "-f",
-                format,
-                "-list_devices",
-                "true",
-                "-i",
-                if cfg!(target_os = "macos") {
-                    ""
-                } else {
-                    "dummy"
-                },
-            ])
-            .output()
-            .context("Cannot find FFmpeg. Install FFmpeg on PATH and restart the app.")?;
-        let list = String::from_utf8_lossy(&out.stderr);
+        let mut cmd = Command::new("ffmpeg");
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-f",
+            format,
+            "-list_devices",
+            "true",
+            "-i",
+            if cfg!(target_os = "macos") {
+                ""
+            } else {
+                "dummy"
+            },
+        ]);
+        let bytes = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(scan_devices(cmd, Duration::from_secs(8)))?;
+        let list = String::from_utf8_lossy(&bytes);
         Ok(json!({"devices":list,"video_inputs":video_inputs(&list,cfg!(target_os="macos"))}))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     bail!("capture unavailable")
+}
+
+// Share the selected input and capture settings with the video-only probe.
+fn camera_input(cmd: &mut Command, cam: &str, mic: Option<&str>) -> Result<()> {
+    words(cam, 200)?;
+    ensure!(!cam.trim().is_empty(), "camera required");
+    if let Some(m) = mic {
+        words(m, 200)?;
+        ensure!(!m.trim().is_empty(), "empty microphone ID");
+    }
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        ensure!(
+            !cam.contains(':') && !mic.is_some_and(|m| m.contains(':')),
+            "device ID cannot contain the input separator"
+        );
+    }
+    if cfg!(target_os = "macos") {
+        cmd.args([
+            "-f",
+            "avfoundation",
+            "-framerate",
+            "30",
+            "-i",
+            &format!("{}:{}", cam, mic.unwrap_or("none")),
+        ]);
+    } else if cfg!(target_os = "windows") {
+        let src = match mic {
+            Some(m) => format!("video={cam}:audio={m}"),
+            None => format!("video={cam}"),
+        };
+        cmd.args(["-f", "dshow", "-i", &src]);
+    } else {
+        ensure!(
+            cam.starts_with("/dev/video")
+                && cam.len() > 10
+                && cam[10..].bytes().all(|b| b.is_ascii_digit()),
+            "expected /dev/videoN"
+        );
+        cmd.args(["-f", "v4l2", "-i", cam]);
+        if let Some(m) = mic {
+            cmd.args(["-f", "alsa", "-i", m]);
+        }
+    }
+    Ok(())
+}
+
+impl Start {
+    pub fn resolve_format(&mut self, check_node: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.projection != AUTO {
+            return Ok(());
+        }
+        let Some(camera) = self.camera.as_deref() else {
+            self.projection = 360;
+            return Ok(());
+        };
+        if self.layout == "sbs-lr" {
+            self.projection = 180;
+            return Ok(());
+        }
+
+        // Validate consent, input syntax, encoder and metadata before any
+        // device access. Never probe just because someone listed cameras.
+        self.projection = 0;
+        prepare(self)?;
+        check_node()?;
+        let (projection, layout) = detect::camera(camera)?;
+        self.projection = projection;
+        self.layout = layout.into();
+        if projection == 180 && layout == "mono" {
+            self.width = self.width.min(1920);
+        }
+        Ok(())
+    }
 }
 
 fn prepare(a: &Start) -> Result<(Info, Command)> {
@@ -196,6 +326,8 @@ fn prepare(a: &Start) -> Result<(Info, Command)> {
         format!("fps=30,scale={w}:{h},setsar=1")
     };
     let mut cmd = Command::new("ffmpeg");
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -236,45 +368,7 @@ fn prepare(a: &Start) -> Result<(Info, Command)> {
             .camera
             .as_ref()
             .context("choose --camera, --file or --test-pattern")?;
-        words(cam, 200)?;
-        ensure!(!cam.trim().is_empty(), "camera required");
-        if let Some(m) = &a.mic {
-            words(m, 200)?;
-            ensure!(!m.trim().is_empty(), "empty microphone ID");
-        }
-        if cfg!(any(target_os = "macos", target_os = "windows")) {
-            ensure!(
-                !cam.contains(':') && !a.mic.as_deref().is_some_and(|m| m.contains(':')),
-                "device ID cannot contain the input separator"
-            );
-        }
-        if cfg!(target_os = "macos") {
-            cmd.args([
-                "-f",
-                "avfoundation",
-                "-framerate",
-                "30",
-                "-i",
-                &format!("{}:{}", cam, a.mic.as_deref().unwrap_or("none")),
-            ]);
-        } else if cfg!(target_os = "windows") {
-            let src = match &a.mic {
-                Some(m) => format!("video={cam}:audio={m}"),
-                None => format!("video={cam}"),
-            };
-            cmd.args(["-f", "dshow", "-i", &src]);
-        } else {
-            ensure!(
-                cam.starts_with("/dev/video")
-                    && cam.len() > 10
-                    && cam[10..].bytes().all(|b| b.is_ascii_digit()),
-                "expected /dev/videoN"
-            );
-            cmd.args(["-f", "v4l2", "-i", cam]);
-            if let Some(m) = &a.mic {
-                cmd.args(["-f", "alsa", "-i", m]);
-            }
-        }
+        camera_input(&mut cmd, cam, a.mic.as_deref())?;
     }
     let encoder = match a.encoder.as_str() {
         "auto" if cfg!(target_os = "macos") && !a.test_pattern => "h264_videotoolbox",
@@ -365,12 +459,15 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn stop_capture(&self) -> Result<bool> {
+    pub(crate) async fn stop_capture(&self, expected: Option<&str>) -> Result<bool> {
         let mut done = {
             let mut s = self.lock();
             let Some(running) = s.capture.as_mut() else {
                 return Ok(false);
             };
+            if expected.is_some_and(|id| id != running.id) {
+                return Ok(false);
+            }
             let done = running.done.clone();
             if let Some(tx) = running.stop.take() {
                 let _ = tx.send(());
@@ -434,7 +531,12 @@ impl Engine {
                     let file = dir.path().join(format!("seg{next}.m4s"));
                     if !file.is_file() { continue }
                     ensure!(file.metadata()?.len() <= MAX as u64, "fragment too large");
-                    let packet = Stored::new(&stream,next,std::fs::read(file)?)?;
+                    let bytes=std::fs::read(file)?;
+                    if (next-1).is_multiple_of(30)
+                        && let Ok(init)=std::fs::read(dir.path().join("init.mp4")) {
+                        node.make_preview(stream.clone(),init,bytes.clone());
+                    }
+                    let packet = Stored::new(&stream,next,bytes)?;
                     let mut s = node.lock();
                     // Stop may have run while the fragment was being encrypted.
                     if !s.capture.as_ref().is_some_and(|c|c.stop.is_some()) { break }
@@ -467,6 +569,7 @@ impl Engine {
             drop(dir);
             let mut s = node.lock();
             node.end_publication(&mut s);
+            s.previews.remove(&stream);
             s.capture = None;
             s.capture_error = result.err().map(|e| e.to_string());
             let _ = finished.send(true);
@@ -478,12 +581,46 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn device_list_is_bounded_without_opening_hardware() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo camera >&2 && exit 1"]);
+        assert_eq!(
+            scan_devices(cmd, Duration::from_secs(2)).await.unwrap(),
+            b"camera\n"
+        );
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let err = scan_devices(cmd, Duration::from_millis(25))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+    }
     use clap::Parser;
 
     #[derive(Parser)]
     struct CaptureArgs {
         #[command(flatten)]
         start: Start,
+    }
+
+    #[test]
+    fn mac_camera_names_exclude_avfoundation_identifiers() {
+        let mac = "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+                   [AVFoundation indev @ 0x1] [0] FaceTime HD Camera  [uid:example-id]\n\
+                   [AVFoundation indev @ 0x1] [1] USB Camera [uid:123] [serial:456]\n\
+                   [AVFoundation indev @ 0x1] [2] Capture screen 0\n\
+                   [AVFoundation indev @ 0x1] AVFoundation audio devices:\n\
+                   [AVFoundation indev @ 0x1] [0] Mic  [uid:audio]";
+        assert_eq!(
+            video_inputs(mac, true),
+            vec![
+                json!({"id":"FaceTime HD Camera","name":"FaceTime HD Camera"}),
+                json!({"id":"USB Camera","name":"USB Camera"}),
+            ]
+        );
     }
 
     #[test]
@@ -508,7 +645,31 @@ mod tests {
     }
 
     #[test]
-    fn flat_camera_is_opt_in_and_silent_by_default() {
+    fn auto_camera_checks_consent_before_access_and_does_not_change_other_sources() {
+        let mut source = CaptureArgs::parse_from([
+            "capture",
+            "--camera",
+            "Integrated Camera",
+            "--title",
+            "Desk",
+        ])
+        .start;
+        assert_eq!(source.projection, AUTO);
+        assert!(
+            source
+                .resolve_format(|| panic!("no camera access before consent"))
+                .is_err()
+        );
+        let mut demo =
+            CaptureArgs::parse_from(["capture", "--test-pattern", "--title", "Example"]).start;
+        demo.resolve_format(|| panic!("test pattern must never probe a device"))
+            .unwrap();
+        assert_eq!(demo.projection, 360);
+        assert!(projection("auto").is_err());
+    }
+
+    #[test]
+    fn explicit_camera_projection_preserves_consent_and_silent_audio() {
         let camera = if cfg!(any(target_os = "macos", windows)) {
             "Integrated Webcam"
         } else {

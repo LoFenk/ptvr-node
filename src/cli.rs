@@ -41,6 +41,12 @@ enum Cmd {
         cmd: Stream,
     },
     Search {
+        /// Include cached recent still images from publishers.
+        #[arg(long)]
+        thumbnails: bool,
+        /// Desktop cache index of stream IDs and frame timestamps.
+        #[arg(long, hide = true, default_value = "{}")]
+        known_previews: String,
         #[arg(default_value = "")]
         q: String,
         #[arg(long, default_value = "")]
@@ -48,21 +54,33 @@ enum Cmd {
         #[arg(long,value_parser=capture::projection)]
         projection: Option<u16>,
     },
+    /// Start playback in PeerTubeVR on this computer.
     Watch {
         id: String,
+        /// Maximum session spend. Use 0B to require a free LAN path.
         #[arg(long,value_parser=bytes)]
         max_spend: u64,
         #[arg(long)]
         yes: bool,
-        #[arg(long, default_value = "browser")]
-        player: String,
+        // Preserve the old local adapter for automation and mixed-version desktops.
+        #[arg(long, hide = true, value_parser = ["url"])]
+        player: Option<String>,
     },
-    Close,
+    #[command(hide = true)]
+    Playback,
+    Close {
+        #[arg(long, hide = true)]
+        session: Option<String>,
+    },
 }
 #[derive(Subcommand)]
 enum NodeCmd {
     Run(Config),
-    Stop,
+    Stop {
+        /// Leave the node running if a relay, capture or player still needs it.
+        #[arg(long)]
+        if_idle: bool,
+    },
 }
 #[derive(Subcommand)]
 enum Wallet {
@@ -101,7 +119,16 @@ enum Relay {
 #[derive(Subcommand)]
 enum Peers {
     List,
-    Add { addr: String },
+    Add {
+        addr: String,
+    },
+    /// Measure a connected device with a short upload and download. Prefer LAN.
+    SpeedTest {
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        lan_only: bool,
+    },
 }
 #[derive(Subcommand)]
 enum Stream {
@@ -111,7 +138,11 @@ enum Stream {
         id: String,
     },
     Start(Box<capture::Start>),
-    Stop,
+    Stop {
+        /// Stop only if the same public broadcast is still running.
+        #[arg(long)]
+        capture: Option<String>,
+    },
 }
 #[derive(Args, Default)]
 pub struct Config {
@@ -131,8 +162,11 @@ pub struct Config {
     pub upload_limit: u64,
     #[arg(long,default_value="500GB",value_parser=bytes)]
     pub monthly_limit: u64,
-    /// Publisher-local initial demo balance per identity. Never real credits.
-    #[arg(long,default_value="0B",value_parser=bytes)]
+    /// Simulate an internet route on loopback for accounting tests.
+    #[arg(long, hide = true)]
+    pub meter_loopback: bool,
+    /// Starting allowance for a new profile. Test credits have no monetary value.
+    #[arg(long,default_value="1GB",value_parser=bytes)]
     pub test_credit: u64,
 }
 fn amount(s: &str, units: &[(&str, u64)]) -> Result<u64, String> {
@@ -249,6 +283,7 @@ pub async fn run(dir: PathBuf, cfg: Config) -> Result<()> {
     let api_token = token();
     let state = State {
         relay: cfg.relay,
+        meter_loopback: cfg.meter_loopback,
         up_limit: cfg.upload_limit,
         month_limit: cfg.monthly_limit,
         ..Default::default()
@@ -266,11 +301,19 @@ pub async fn run(dir: PathBuf, cfg: Config) -> Result<()> {
         buying: Default::default(),
         pulls: Default::default(),
         slots: Arc::new(Semaphore::new(12)),
+        preview_slots: Arc::new(Semaphore::new(4)),
         stop: Default::default(),
     });
     let listen = cfg.listen.parse()?;
-    let seeds = cfg
-        .peers
+    let mut addresses = cfg.peers;
+    if cfg.lan {
+        for address in node.db().seeds()? {
+            if !addresses.contains(&address) && addresses.len() < 64 {
+                addresses.push(address);
+            }
+        }
+    }
+    let seeds = addresses
         .into_iter()
         .map(|s| s.parse())
         .collect::<Result<Vec<_>, _>>()?;
@@ -291,7 +334,7 @@ pub async fn run(dir: PathBuf, cfg: Config) -> Result<()> {
      _=tokio::signal::ctrl_c()=>Ok(()),
      _=node.stop.notified()=>Ok(()),
     };
-    node.stop_capture().await?;
+    node.stop_capture(None).await?;
     res
 }
 pub fn request(dir: &Path, act: &Action) -> Result<Value> {
@@ -331,7 +374,9 @@ fn invoke(c: Cli) -> Result<Value> {
                 .block_on(run(dir, cfg))?;
             return Ok(Value::Null);
         }
-        Cmd::Node { cmd: NodeCmd::Stop } => Action::Shutdown,
+        Cmd::Node {
+            cmd: NodeCmd::Stop { if_idle },
+        } => Action::Shutdown { if_idle },
         Cmd::Devices => return capture::devices(),
         Cmd::Status | Cmd::Peers { cmd: Peers::List } | Cmd::Relay { cmd: Relay::Stats } => {
             Action::Status
@@ -339,6 +384,9 @@ fn invoke(c: Cli) -> Result<Value> {
         Cmd::Peers {
             cmd: Peers::Add { addr },
         } => Action::Add { addr },
+        Cmd::Peers {
+            cmd: Peers::SpeedTest { peer, lan_only },
+        } => Action::SpeedTest { peer, lan_only },
         Cmd::Wallet {
             cmd: Wallet::Create,
         } => return Ok(json!({"wallet":key(&dir,true)?.public().to_peer_id().to_string()})),
@@ -378,9 +426,16 @@ fn invoke(c: Cli) -> Result<Value> {
             if let Some(file) = source.file.as_mut() {
                 *file = file.canonicalize()?;
             }
+            source.resolve_format(|| {
+                let status = request(&dir, &Action::Status)?;
+                ensure!(status["capture"] == false, "already broadcasting");
+                Ok(())
+            })?;
             Action::Start { source: *source }
         }
-        Cmd::Stream { cmd: Stream::Stop } => Action::Stop,
+        Cmd::Stream {
+            cmd: Stream::Stop { capture },
+        } => Action::Stop { capture },
         Cmd::Stream {
             cmd: Stream::Manifest { id },
         } => Action::Manifest { id },
@@ -388,62 +443,41 @@ fn invoke(c: Cli) -> Result<Value> {
             q: String::new(),
             tag: String::new(),
             projection: None,
+            thumbnails: false,
+            known_previews: Default::default(),
         },
-        Cmd::Search { q, tag, projection } => Action::Search { q, tag, projection },
-        Cmd::Close => Action::Close,
+        Cmd::Search {
+            q,
+            tag,
+            projection,
+            thumbnails,
+            known_previews,
+        } => Action::Search {
+            q,
+            tag,
+            projection,
+            thumbnails,
+            known_previews: serde_json::from_str(&known_previews)?,
+        },
+        Cmd::Close { session } => Action::Close { session },
+        Cmd::Playback => Action::Playback,
         Cmd::Watch {
             id,
             max_spend,
             yes,
-            player,
+            player: _,
         } => {
             ensure!(
                 yes,
                 "supply --yes to spend up to your stated limit in test bytes"
             );
-            ensure!(
-                matches!(player.as_str(), "browser" | "url" | "vlc" | "ffplay"),
-                "choose browser, url, vlc or ffplay"
+            let info = request(&dir, &Action::Watch { id, max: max_spend })?;
+            if c.json {
+                return Ok(info);
+            }
+            return Ok(
+                json!({"playing":info["id"],"message":"Open PeerTubeVR on this computer to watch."}),
             );
-            let r = request(&dir, &Action::Watch { id, max: max_spend })?;
-            if player == "url" {
-                return Ok(r);
-            }
-            let launch = if player == "browser" {
-                let url = r["player"].as_str().context("missing player")?;
-                #[cfg(target_os = "windows")]
-                let mut cmd = std::process::Command::new("rundll32.exe");
-                #[cfg(target_os = "windows")]
-                cmd.arg("url.dll,FileProtocolHandler");
-                #[cfg(not(target_os = "windows"))]
-                let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") {
-                    "open"
-                } else {
-                    "xdg-open"
-                });
-                cmd.arg(url)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-            } else {
-                let exe = if cfg!(target_os = "macos") && player == "vlc" {
-                    "/Applications/VLC.app/Contents/MacOS/VLC"
-                } else {
-                    &player
-                };
-                std::process::Command::new(exe)
-                    .arg(r["playlist"].as_str().context("missing playlist")?)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-            };
-            if let Err(e) = launch {
-                let _ = request(&dir, &Action::Close);
-                bail!("cannot start player: {e}")
-            }
-            return Ok(json!({"playing":r["id"]}));
         }
     };
     request(&dir, &act)

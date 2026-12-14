@@ -81,9 +81,14 @@ def exercise(nodes, directory):
     ids = {n: cli(n, "status")["wallet"] for n in nodes}
     wait(lambda: ids[b] in cli(a, "status")["peers"] and ids[a] in cli(b, "status")["peers"])
     print("PASS automatic LAN discovery between isolated hosts", flush=True)
+    wait(lambda: cli(a, "status").get("speed_test_peer") == ids[b])
+    sample = cli(a, "peers", "speed-test", "--lan-only")
+    assert sample["peer"] == ids[b] and sample["lan"] and sample["bytes_each_way"] == 250_000
+    assert min(sample[k] for k in ("upload_mbps", "download_mbps", "latency_ms")) > 0
+    print("PASS speed test between idle LAN devices without any video", flush=True)
     streams = {}
     for n in nodes:
-        streams[n] = cli(n, "stream", "start", "--camera", "/dev/video0", "--projection", "flat",
+        streams[n] = cli(n, "stream", "start", "--camera", "/dev/video0",
                          "--title", n, "--width", "960", "--mbps", "1", "--confirm-live")["id"]
 
     def visible(n, other):
@@ -94,7 +99,7 @@ def exercise(nodes, directory):
     wait(lambda: visible(a, b) and visible(b, a))
     urls = {}
     for n, other in [(a, b), (b, a)]:
-        play = cli(n, "watch", streams[other], "--player", "url", "--max-spend", "5MB", "--yes")
+        play = cli(n, "watch", streams[other], "--max-spend", "1B", "--yes")
         assert play["projection"] == 0 and play["layout"] == "mono"
         urls[n] = play["playlist"]
     for n in nodes:
@@ -102,7 +107,11 @@ def exercise(nodes, directory):
         assert b"4.m4s" in get(n, urls[n])
         assert get(n, base + "/init.mp4") == (directory / "init.mp4").read_bytes()
         assert get(n, base + "/4.m4s") == (directory / "seg4.m4s").read_bytes()
-        assert cli(n, "status")["capture"]
+        status = cli(n, "status")
+        assert status["capture"] and status["viewing_lan"] and status["lan_peers"]
+        assert status["credit_bytes"] == status["downloaded"] == status["uploaded"] == 0
+        assert status["lan_downloaded"] > 1 and status["remaining"] == 1
+    print("PASS zero balance and one-byte limits on LAN", flush=True)
     print("PASS simultaneous broadcast and playback, both directions, intact 2D video", flush=True)
     for n in nodes:
         cli(n, "close")
@@ -127,7 +136,7 @@ def main(binary, directory):
                    "-v", f"{binary}:/ptvr:ro", "-v", f"{directory}:/fixture:ro",
                    "-e", "PATH=/fixture:/usr/bin:/bin", "-e", "PTVR_HOME=/tmp/ptvr",
                    "-d", "debian:bookworm-slim", "/ptvr", "node", "run", "--init",
-                   "--test-credit", "1GB", "--lan", "--listen", "/ip4/0.0.0.0/udp/0/quic-v1")
+                   "--test-credit", "0B", "--monthly-limit", "1B", "--lan", "--listen", "/ip4/0.0.0.0/udp/0/quic-v1")
             nodes.append(name)
         exercise(nodes, directory)
     except Exception:
