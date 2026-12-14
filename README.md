@@ -1,4 +1,4 @@
-# PeerTubeVR node and CLI
+# Pepper Tube VR node and CLI
 
 The Rust node captures, publishes, discovers, forwards and plays live public feeds. The same crate builds the Android native library used by the Quest viewer. Version 0.1.0 supports one active publisher and one active player per profile. The viewer tracks one starter allowance and each publisher settles its own test credits.
 
@@ -14,6 +14,8 @@ ptvr node run --init
 ~~~
 
 Keep the last command running. It creates an identity if missing, binds a random loopback QUIC port and prints an address ending in `/p2p/PEER_ID`. A profile is locked while running. `ptvr doctor` shows the default profile path. Select a different one with `--home DIR` or `PTVR_HOME`. Use `--json` for compact JSON responses. Run `ptvr --help` and subcommand help for the exact syntax.
+
+New installations use the PepperTubeVR profile directory. Upgrades reuse the existing profile in place so the wallet, credit balance, saved devices and running node stay together. If both profiles are initialized, the new one takes precedence. Use `ptvr doctor` to check the active path. An explicit `--home` or `PTVR_HOME` still takes priority.
 
 In another terminal using the same profile, start a public source. Set PATH in every new shell or use the full executable path.
 
@@ -42,7 +44,7 @@ ptvr stream stop
 ptvr node stop
 ~~~
 
-Keep [PeerTubeVR desktop](https://github.com/LoFenk/ptvr-desktop) open on the viewer profile while using `watch`. For this example, start it with `PTVR_HOME="$PWD/viewer" ptvr-desktop` from the same directory. Video opens in its Watch tab. Desktop playback requires FFmpeg and starts muted. Select **Stop watching** or run `ptvr --home ./viewer close` to end the session.
+Keep [Pepper Tube VR desktop](https://github.com/LoFenk/ptvr-desktop) open on the viewer profile while using `watch`. For this example, start it with `PTVR_HOME="$PWD/viewer" ptvr-desktop` from the same directory. Video opens in its Watch tab. Desktop playback requires FFmpeg and starts muted. Select **Stop watching** or run `ptvr --home ./viewer close` to end the session.
 
 The CLI and desktop use the same authorized session. Treat the loopback playlist in machine-readable output as a bearer credential. Avoid sharing it in logs or screenshots.
 
@@ -65,7 +67,7 @@ Use `ptvr --json stream manifest "$STREAM_ID" > announcement.json` on a connecte
 ## Leave a computer relaying
 
 ~~~sh
-peertubevr-node --init --lan --listen /ip4/0.0.0.0/udp/0/quic-v1 \
+peppertubevr-node --init --lan --listen /ip4/0.0.0.0/udp/0/quic-v1 \
   --upload-limit 50Mbps --monthly-limit 500GB
 ~~~
 

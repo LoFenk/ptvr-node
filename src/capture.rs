@@ -501,10 +501,9 @@ impl Engine {
             !s.shutting_down && s.capture.is_none(),
             "node is stopping or already broadcasting"
         );
-        let mut child = cmd
-            .current_dir(dir.path())
-            .spawn()
-            .context("FFmpeg could not start. Install FFmpeg on PATH and restart PeerTubeVR.")?;
+        let mut child = cmd.current_dir(dir.path()).spawn().context(
+            "FFmpeg could not start. Install FFmpeg on PATH and restart Pepper Tube VR.",
+        )?;
         s.capture = Some(Running {
             id: id.clone(),
             stop: Some(tx),

@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
 #[derive(Parser)]
-#[command(name = "ptvr", version, about = "PeerTubeVR • public live video lab")]
+#[command(
+    name = "ptvr",
+    version,
+    about = "Pepper Tube VR • public live video lab"
+)]
 struct Cli {
     #[arg(long, global = true, env = "PTVR_HOME")]
     home: Option<PathBuf>,
@@ -54,7 +58,7 @@ enum Cmd {
         #[arg(long,value_parser=capture::projection)]
         projection: Option<u16>,
     },
-    /// Start playback in PeerTubeVR on this computer.
+    /// Start playback in Pepper Tube VR on this computer.
     Watch {
         id: String,
         /// Maximum session spend. Use 0B to require a free LAN path.
@@ -205,11 +209,41 @@ fn rate(s: &str) -> Result<u64, String> {
         Ok(v)
     }
 }
-fn home() -> Result<PathBuf> {
-    Ok(directories::ProjectDirs::from("live", "ptvr", "PeerTubeVR")
+fn profile_dir(app: &str) -> Result<PathBuf> {
+    Ok(directories::ProjectDirs::from("live", "ptvr", app)
         .context("set PTVR_HOME")?
         .data_local_dir()
         .to_owned())
+}
+
+fn default_profile(current: PathBuf, previous: PathBuf) -> Result<PathBuf> {
+    // An upgrade must use the existing wallet, database and process lock as
+    // a unit. Never move a running node's files or copy a private key.
+    if !current.join("identity.key").try_exists()? && previous.join("identity.key").try_exists()? {
+        return Ok(previous);
+    }
+    Ok(current)
+}
+
+fn home() -> Result<PathBuf> {
+    default_profile(profile_dir("PepperTubeVR")?, profile_dir("PeerTubeVR")?)
+}
+
+#[test]
+fn default_profile_keeps_existing_wallet_and_prefers_an_initialized_new_profile() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let current = tmp.path().join("current");
+    let previous = tmp.path().join("previous");
+    let resolve = || default_profile(current.clone(), previous.clone());
+    assert_eq!(resolve()?, current);
+    let wallet = key(&previous, true)?.public().to_peer_id();
+    fs::create_dir(&current)?;
+    assert_eq!(resolve()?, previous);
+    assert_eq!(key(&resolve()?, true)?.public().to_peer_id(), wallet);
+    assert!(!current.join("identity.key").exists());
+    key(&current, true)?;
+    assert_eq!(resolve()?, current);
+    Ok(())
 }
 fn save(dir: &Path, name: &str, data: &[u8], overwrite: bool) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -327,7 +361,7 @@ pub async fn run(dir: PathBuf, cfg: Config) -> Result<()> {
         true,
     )?;
     let _guard = Guard(dir.join("api.json"));
-    eprintln!("PeerTubeVR lab   {me}   Local trial accounting only");
+    eprintln!("Pepper Tube VR lab   {me}   Local trial accounting only");
     let res = tokio::select! {
      res=mesh::run(node.clone(),rx,listen,seeds,cfg.lan)=>res,
      res=control::server(node.clone(),listener)=>res,
@@ -476,7 +510,7 @@ fn invoke(c: Cli) -> Result<Value> {
                 return Ok(info);
             }
             return Ok(
-                json!({"playing":info["id"],"message":"Open PeerTubeVR on this computer to watch."}),
+                json!({"playing":info["id"],"message":"Open Pepper Tube VR on this computer to watch."}),
             );
         }
     };
